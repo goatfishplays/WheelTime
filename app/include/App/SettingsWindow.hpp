@@ -71,6 +71,8 @@ private:
     void refreshLists();
     void refreshMenuList();
     void refreshActionList();
+    void applyMenuListFilter();
+    void applyActionListFilter();
     void refreshEditors();
     void refreshMenuEditor();
     void refreshActionEditor();
@@ -118,7 +120,9 @@ private:
     SelectionKind m_selectionKind{SelectionKind::None};
     bool m_isRecordingKeystroke{false};
 
+    QLineEdit *m_menuSearchEdit{nullptr};
     QListWidget *m_menuList{nullptr};
+    QLineEdit *m_actionSearchEdit{nullptr};
     QListWidget *m_actionList{nullptr};
     QStackedWidget *m_editorStack{nullptr};
 

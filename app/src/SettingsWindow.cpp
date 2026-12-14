@@ -21,6 +21,7 @@
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSplitter>
+#include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -232,27 +233,276 @@ namespace
         return column;
     }
 
-    QToolButton *makeCollapseToggle(const QString &title, QWidget *parent)
+    struct ReorderableListRow
+    {
+        QWidget *widget{nullptr};
+        QLabel *label{nullptr};
+        QToolButton *moveUpButton{nullptr};
+        QToolButton *moveDownButton{nullptr};
+        QToolButton *removeButton{nullptr};
+    };
+
+    void syncReorderableListRowSelection(QListWidget *list)
+    {
+        if (list == nullptr)
+        {
+            return;
+        }
+        const int current = list->currentRow();
+        for (int row = 0; row < list->count(); ++row)
+        {
+            QListWidgetItem *item = list->item(row);
+            QWidget *widget = item != nullptr ? list->itemWidget(item) : nullptr;
+            if (widget == nullptr)
+            {
+                continue;
+            }
+            const bool selected = row == current;
+            if (widget->property("selected").toBool() == selected)
+            {
+                continue;
+            }
+            widget->setProperty("selected", selected);
+            widget->style()->unpolish(widget);
+            widget->style()->polish(widget);
+            widget->update();
+        }
+    }
+
+    /// @brief Label + per-row Up/Down/Remove controls for slot and action-item lists.
+    /// The row widget paints its own bar so text/controls stay inside it (QListWidget
+    /// item chrome + setItemWidget padding often leaves labels outside the fill).
+    ReorderableListRow makeReorderableListRow(QWidget *parent, const QString &labelText)
+    {
+        ReorderableListRow row;
+        row.widget = new QWidget(parent);
+        row.widget->setObjectName(QStringLiteral("reorderableListRow"));
+        row.widget->setAttribute(Qt::WA_StyledBackground, true);
+        row.widget->setProperty("selected", false);
+        auto *layout = new QHBoxLayout(row.widget);
+        layout->setContentsMargins(14, 10, 10, 10);
+        layout->setSpacing(6);
+        layout->setAlignment(Qt::AlignVCenter);
+
+        row.label = new QLabel(labelText, row.widget);
+        row.label->setObjectName(QStringLiteral("reorderableListRowLabel"));
+        row.label->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+        row.label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        row.label->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        row.label->setWordWrap(false);
+
+        const auto makeRowButton = [&](Qt::ArrowType arrow, const QString &objectName,
+                                       const QString &tooltip) -> QToolButton *
+        {
+            auto *button = new QToolButton(row.widget);
+            button->setObjectName(objectName);
+            button->setAutoRaise(true);
+            button->setCursor(Qt::PointingHandCursor);
+            button->setFocusPolicy(Qt::NoFocus);
+            button->setFixedSize(28, 28);
+            button->setToolTip(tooltip);
+            if (arrow == Qt::NoArrow)
+            {
+                button->setText(QStringLiteral("×"));
+                button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+            }
+            else
+            {
+                button->setArrowType(arrow);
+                button->setToolButtonStyle(Qt::ToolButtonIconOnly);
+            }
+            return button;
+        };
+
+        row.moveUpButton = makeRowButton(Qt::UpArrow, QStringLiteral("listRowButton"),
+                                         QStringLiteral("Move up"));
+        row.moveDownButton = makeRowButton(Qt::DownArrow, QStringLiteral("listRowButton"),
+                                           QStringLiteral("Move down"));
+        row.removeButton = makeRowButton(Qt::NoArrow, QStringLiteral("listRowRemoveButton"),
+                                         QStringLiteral("Remove"));
+
+        layout->addWidget(row.label, 1, Qt::AlignVCenter);
+        layout->addWidget(row.moveUpButton, 0, Qt::AlignVCenter);
+        layout->addWidget(row.moveDownButton, 0, Qt::AlignVCenter);
+        layout->addWidget(row.removeButton, 0, Qt::AlignVCenter);
+
+        const int rowHeight = std::max(48, row.widget->sizeHint().height());
+        row.widget->setFixedHeight(rowHeight);
+        return row;
+    }
+
+    QToolButton *makeCollapseToggle(const QString &title, QWidget *parent, bool startExpanded = true)
     {
         auto *toggle = new QToolButton(parent);
         toggle->setText(title);
         toggle->setCheckable(true);
-        toggle->setChecked(true);
+        toggle->setChecked(startExpanded);
         toggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        toggle->setArrowType(Qt::DownArrow);
+        toggle->setArrowType(startExpanded ? Qt::DownArrow : Qt::RightArrow);
         toggle->setAutoRaise(true);
         toggle->setObjectName("sectionCollapseToggle");
         toggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        toggle->setCursor(Qt::PointingHandCursor);
         return toggle;
     }
 
-    void bindCollapseToggle(QToolButton *toggle, QWidget *body)
+    constexpr auto kSectionCollapsedProperty = "sectionCollapsed";
+    constexpr auto kExpandedMinHeightProperty = "expandedMinHeight";
+    constexpr auto kTopPackHostName = "splitterTopPackHost";
+
+    /// @brief Hosts a vertical splitter above an external stretch so leftover
+    /// space sits under the last section with no trailing splitter handle.
+    QWidget *installTopPackHost(QSplitter *splitter)
     {
-        QObject::connect(toggle, &QToolButton::toggled, body, [toggle, body](bool expanded)
-                         {
-                             body->setVisible(expanded);
-                             toggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
-                         });
+        auto *host = new QWidget();
+        host->setObjectName(QString::fromLatin1(kTopPackHostName));
+        auto *layout = new QVBoxLayout(host);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        layout->addWidget(splitter, 1);
+        layout->addStretch(0);
+        return host;
+    }
+
+    void packSplitterSectionsToTop(QSplitter *splitter)
+    {
+        if (splitter == nullptr || splitter->orientation() != Qt::Vertical || splitter->count() <= 0)
+        {
+            return;
+        }
+
+        QList<int> sizes = splitter->sizes();
+        while (sizes.size() < splitter->count())
+        {
+            sizes.append(0);
+        }
+
+        bool anyExpanded = false;
+        int lastExpanded = -1;
+        for (int i = 0; i < splitter->count(); ++i)
+        {
+            QWidget *section = splitter->widget(i);
+            const bool collapsed = section->property(kSectionCollapsedProperty).toBool();
+            if (collapsed)
+            {
+                int headerHeight = section->maximumHeight();
+                if (headerHeight >= QWIDGETSIZE_MAX / 2)
+                {
+                    headerHeight = section->sizeHint().height();
+                }
+                sizes[i] = std::max(0, headerHeight);
+                splitter->setStretchFactor(i, 0);
+            }
+            else
+            {
+                anyExpanded = true;
+                lastExpanded = i;
+                splitter->setStretchFactor(i, 1);
+                const int floorHeight = std::max(section->minimumHeight(), section->minimumSizeHint().height());
+                if (sizes[i] < floorHeight)
+                {
+                    sizes[i] = floorHeight;
+                }
+            }
+        }
+
+        const int handleSpace = splitter->handleWidth() * std::max(0, splitter->count() - 1);
+        int sectionSum = 0;
+        for (int size : sizes)
+        {
+            sectionSum += size;
+        }
+        const int contentSum = sectionSum + handleSpace;
+
+        if (auto *host = splitter->parentWidget();
+            host != nullptr && host->objectName() == QLatin1String(kTopPackHostName))
+        {
+            if (auto *hostLayout = qobject_cast<QVBoxLayout *>(host->layout()))
+            {
+                // Expanded: splitter fills the host. Collapsed: stretch below
+                // absorbs leftover so headers stay top-packed.
+                hostLayout->setStretch(0, anyExpanded ? 1 : 0);
+                if (hostLayout->count() > 1)
+                {
+                    hostLayout->setStretch(1, anyExpanded ? 0 : 1);
+                }
+            }
+
+            if (anyExpanded)
+            {
+                const int expandedMin = splitter->property(kExpandedMinHeightProperty).toInt();
+                splitter->setMinimumHeight(expandedMin > 0 ? expandedMin : 0);
+                splitter->setMaximumHeight(QWIDGETSIZE_MAX);
+                splitter->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+                const int available = std::max(contentSum, host->height());
+                const int leftover = available - contentSum;
+                if (leftover > 0 && lastExpanded >= 0)
+                {
+                    sizes[lastExpanded] += leftover;
+                }
+            }
+            else
+            {
+                splitter->setMinimumHeight(0);
+                splitter->setMaximumHeight(contentSum);
+                splitter->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
+            }
+        }
+
+        splitter->setSizes(sizes);
+        splitter->updateGeometry();
+    }
+
+    /// @brief Shows/hides @p body and shrinks @p sectionHost so splitter neighbors reclaim space.
+    void bindCollapseToggle(QToolButton *toggle, QWidget *body, QWidget *sectionHost = nullptr,
+                            int expandedMinHeight = 0)
+    {
+        if (auto *group = qobject_cast<QGroupBox *>(sectionHost))
+        {
+            // Title lives on the toggle; drop the native title band so QSS
+            // margin-top does not leave a blank strip above the header.
+            group->setTitle(QString());
+            group->setObjectName(QStringLiteral("collapsibleSection"));
+        }
+
+        const auto apply = [toggle, body, sectionHost, expandedMinHeight](bool expanded)
+        {
+            body->setVisible(expanded);
+            toggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+            if (sectionHost == nullptr)
+            {
+                return;
+            }
+
+            sectionHost->setProperty(kSectionCollapsedProperty, !expanded);
+
+            if (expanded)
+            {
+                sectionHost->setMaximumHeight(QWIDGETSIZE_MAX);
+                if (expandedMinHeight > 0)
+                {
+                    sectionHost->setMinimumHeight(expandedMinHeight);
+                }
+            }
+            else
+            {
+                sectionHost->setMinimumHeight(0);
+                // Drop any prior clamp so sizeHint reflects the header-only state.
+                sectionHost->setMaximumHeight(QWIDGETSIZE_MAX);
+                sectionHost->adjustSize();
+                sectionHost->setMaximumHeight(sectionHost->sizeHint().height());
+            }
+            sectionHost->updateGeometry();
+
+            if (auto *splitter = qobject_cast<QSplitter *>(sectionHost->parentWidget()))
+            {
+                packSplitterSectionsToTop(splitter);
+            }
+        };
+
+        QObject::connect(toggle, &QToolButton::toggled, body, apply);
+        apply(toggle->isChecked());
     }
 }
 
@@ -285,7 +535,8 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     leftSplit->setChildrenCollapsible(false);
     leftSplit->setOpaqueResize(true);
 
-    m_globalGroup = new QGroupBox("Global", leftSplit);
+    m_globalGroup = new QGroupBox(leftSplit);
+    auto *graphicsToggle = makeCollapseToggle("Global", m_globalGroup);
     auto *graphicsBody = new QWidget(m_globalGroup);
     auto *graphicsForm = new QFormLayout(graphicsBody);
     graphicsForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
@@ -430,37 +681,65 @@ SettingsWindow::SettingsWindow(QWidget *parent)
 
     auto *graphicsLayout = new QVBoxLayout(m_globalGroup);
     graphicsLayout->setContentsMargins(8, 8, 8, 8);
+    graphicsLayout->setSpacing(6);
     auto *graphicsScroll = wrapInScrollArea(graphicsBody, m_globalGroup, true);
+    graphicsLayout->addWidget(graphicsToggle);
     graphicsLayout->addWidget(graphicsScroll);
     lockFormLabelsToFullText(graphicsForm);
     lockScrollContentToHint(graphicsBody);
-    m_globalGroup->setMinimumHeight(140);
+    bindCollapseToggle(graphicsToggle, graphicsScroll, m_globalGroup, 140);
 
-    auto *menusGroup = new QGroupBox("Menus", leftSplit);
-    auto *menusLayout = new QVBoxLayout(menusGroup);
-    m_menuList = new QListWidget(menusGroup);
+    auto *menusGroup = new QGroupBox(leftSplit);
+    auto *menusOuter = new QVBoxLayout(menusGroup);
+    menusOuter->setContentsMargins(8, 8, 8, 8);
+    menusOuter->setSpacing(6);
+    auto *menusToggle = makeCollapseToggle("Menus", menusGroup);
+    auto *menusBody = new QWidget(menusGroup);
+    auto *menusLayout = new QVBoxLayout(menusBody);
+    menusLayout->setContentsMargins(0, 0, 0, 0);
+    m_menuSearchEdit = new QLineEdit(menusBody);
+    m_menuSearchEdit->setObjectName("menuSearch");
+    m_menuSearchEdit->setPlaceholderText("Search menus...");
+    m_menuSearchEdit->setClearButtonEnabled(true);
+    menusLayout->addWidget(m_menuSearchEdit);
+    m_menuList = new QListWidget(menusBody);
     m_menuList->setObjectName("menuList");
     menusLayout->addWidget(m_menuList);
     auto *menuButtons = new QHBoxLayout();
-    auto *addMenuButton = new QPushButton("Add Menu", menusGroup);
-    auto *removeMenuButton = new QPushButton("Delete Menu", menusGroup);
+    auto *addMenuButton = new QPushButton("Add Menu", menusBody);
+    auto *removeMenuButton = new QPushButton("Delete Menu", menusBody);
     menuButtons->addWidget(addMenuButton);
     menuButtons->addWidget(removeMenuButton);
     menusLayout->addLayout(menuButtons);
-    menusGroup->setMinimumHeight(140);
+    menusOuter->addWidget(menusToggle);
+    menusOuter->addWidget(menusBody);
+    bindCollapseToggle(menusToggle, menusBody, menusGroup, 140);
 
-    auto *actionsGroup = new QGroupBox("Actions", leftSplit);
-    auto *actionsLayout = new QVBoxLayout(actionsGroup);
-    m_actionList = new QListWidget(actionsGroup);
+    auto *actionsGroup = new QGroupBox(leftSplit);
+    auto *actionsOuter = new QVBoxLayout(actionsGroup);
+    actionsOuter->setContentsMargins(8, 8, 8, 8);
+    actionsOuter->setSpacing(6);
+    auto *actionsToggle = makeCollapseToggle("Actions", actionsGroup);
+    auto *actionsBody = new QWidget(actionsGroup);
+    auto *actionsLayout = new QVBoxLayout(actionsBody);
+    actionsLayout->setContentsMargins(0, 0, 0, 0);
+    m_actionSearchEdit = new QLineEdit(actionsBody);
+    m_actionSearchEdit->setObjectName("actionSearch");
+    m_actionSearchEdit->setPlaceholderText("Search actions...");
+    m_actionSearchEdit->setClearButtonEnabled(true);
+    actionsLayout->addWidget(m_actionSearchEdit);
+    m_actionList = new QListWidget(actionsBody);
     m_actionList->setObjectName("actionList");
     actionsLayout->addWidget(m_actionList);
     auto *actionButtons = new QHBoxLayout();
-    auto *addActionButton = new QPushButton("Add Action", actionsGroup);
-    auto *removeActionButton = new QPushButton("Delete Action", actionsGroup);
+    auto *addActionButton = new QPushButton("Add Action", actionsBody);
+    auto *removeActionButton = new QPushButton("Delete Action", actionsBody);
     actionButtons->addWidget(addActionButton);
     actionButtons->addWidget(removeActionButton);
     actionsLayout->addLayout(actionButtons);
-    actionsGroup->setMinimumHeight(140);
+    actionsOuter->addWidget(actionsToggle);
+    actionsOuter->addWidget(actionsBody);
+    bindCollapseToggle(actionsToggle, actionsBody, actionsGroup, 140);
 
     leftSplit->addWidget(m_globalGroup);
     leftSplit->addWidget(menusGroup);
@@ -469,7 +748,8 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     leftSplit->setStretchFactor(1, 1);
     leftSplit->setStretchFactor(2, 1);
     leftSplit->setSizes({240, 260, 260});
-    leftLayout->addWidget(leftSplit, 1);
+    leftLayout->addWidget(installTopPackHost(leftSplit), 1);
+    packSplitterSectionsToTop(leftSplit);
 
     splitter->addWidget(leftPane);
     leftPane->setMinimumWidth(300);
@@ -502,11 +782,16 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     auto *menuEditorSplit = new QSplitter(Qt::Vertical);
     menuEditorSplit->setChildrenCollapsible(false);
 
-    auto *menuSettingsGroup = new QGroupBox("Menu Settings", m_menuEditor);
-    auto *menuForm = new QFormLayout(menuSettingsGroup);
-    m_menuNameEdit = new QLineEdit(menuSettingsGroup);
-    m_keystrokeRecordButton = new QPushButton("Unassigned", menuSettingsGroup);
-    m_keystrokeClearButton = new QPushButton("✕", menuSettingsGroup);
+    auto *menuSettingsGroup = new QGroupBox(m_menuEditor);
+    auto *menuSettingsOuter = new QVBoxLayout(menuSettingsGroup);
+    menuSettingsOuter->setContentsMargins(8, 8, 8, 8);
+    menuSettingsOuter->setSpacing(6);
+    auto *menuSettingsToggle = makeCollapseToggle("Menu Settings", menuSettingsGroup);
+    auto *menuSettingsBody = new QWidget(menuSettingsGroup);
+    auto *menuForm = new QFormLayout(menuSettingsBody);
+    m_menuNameEdit = new QLineEdit(menuSettingsBody);
+    m_keystrokeRecordButton = new QPushButton("Unassigned", menuSettingsBody);
+    m_keystrokeClearButton = new QPushButton("✕", menuSettingsBody);
     m_keystrokeClearButton->setObjectName("keystrokeClearButton");
     m_keystrokeClearButton->setFixedWidth(30);
     m_keystrokeClearButton->setCursor(Qt::PointingHandCursor);
@@ -518,23 +803,23 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     keystrokeLayout->setContentsMargins(0, 0, 0, 0);
 
     m_keystrokeRecordButton->installEventFilter(this);
-    m_useLowLevelHookCheck = new QCheckBox("Allow reserved shortcuts (Win+R, Win+S)", menuSettingsGroup);
+    m_useLowLevelHookCheck = new QCheckBox("Allow reserved shortcuts (Win+R, Win+S)", menuSettingsBody);
     m_useLowLevelHookCheck->setToolTip(
         QStringLiteral("Lets this menu's hotkey work even when Windows normally reserves it, "
                        "such as Win+R or Win+S. Other keyboard tools may conflict, and it may "
                        "not work while an Administrator window is in front."));
-    m_executeOnReleaseCheck = new QCheckBox("Execute on release", menuSettingsGroup);
+    m_executeOnReleaseCheck = new QCheckBox("Execute on release", menuSettingsBody);
     m_executeOnReleaseCheck->setToolTip(
         "Runs the highlighted slice when you let go of the hotkey, instead of needing a click.");
-    m_exitOnActionCheck = new QCheckBox("Exit on action", menuSettingsGroup);
+    m_exitOnActionCheck = new QCheckBox("Exit on action", menuSettingsBody);
     m_exitOnActionCheck->setToolTip("Closes the wheel after a slice runs.");
-    m_centerMouseOnOpenCheck = new QCheckBox("Center mouse on open", menuSettingsGroup);
+    m_centerMouseOnOpenCheck = new QCheckBox("Center mouse on open", menuSettingsBody);
     m_centerMouseOnOpenCheck->setToolTip(
         QStringLiteral("Moves the pointer to the wheel when this menu opens. How far from the "
                        "center is set under Global → Mouse on open, unless this menu overrides it."));
-    m_restoreMouseOnCloseCheck = new QCheckBox("Restore mouse on close", menuSettingsGroup);
+    m_restoreMouseOnCloseCheck = new QCheckBox("Restore mouse on close", menuSettingsBody);
     m_restoreMouseOnCloseCheck->setToolTip("Puts the pointer back where it was when the wheel opened.");
-    m_deferUntilExitCheck = new QCheckBox("Defer actions until exit", menuSettingsGroup);
+    m_deferUntilExitCheck = new QCheckBox("Defer actions until exit", menuSettingsBody);
     m_deferUntilExitCheck->setToolTip(
         QStringLiteral("Holds chosen actions until the wheel closes, then runs them in order. "
                        "Turn on Exit on action if you want one pick to close the wheel first, then run."));
@@ -546,12 +831,15 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     menuForm->addRow("", m_centerMouseOnOpenCheck);
     menuForm->addRow("", m_restoreMouseOnCloseCheck);
     menuForm->addRow("", m_deferUntilExitCheck);
+    menuSettingsOuter->addWidget(menuSettingsToggle);
+    menuSettingsOuter->addWidget(menuSettingsBody);
+    bindCollapseToggle(menuSettingsToggle, menuSettingsBody, menuSettingsGroup);
 
-    auto *layoutOverridesGroup = new QGroupBox("Layout overrides", m_menuEditor);
+    auto *layoutOverridesGroup = new QGroupBox(m_menuEditor);
     auto *layoutOverridesOuter = new QVBoxLayout(layoutOverridesGroup);
     layoutOverridesOuter->setContentsMargins(8, 8, 8, 8);
     layoutOverridesOuter->setSpacing(6);
-    auto *layoutOverridesToggle = makeCollapseToggle("Show per-menu layout", layoutOverridesGroup);
+    auto *layoutOverridesToggle = makeCollapseToggle("Layout overrides", layoutOverridesGroup);
     auto *layoutOverridesBody = new QWidget(layoutOverridesGroup);
     auto *layoutOverridesForm = new QFormLayout(layoutOverridesBody);
     layoutOverridesForm->setContentsMargins(0, 4, 0, 0);
@@ -652,38 +940,47 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     menuMouseRowLayout->addWidget(menuMouseControls, 1);
     layoutOverridesForm->addRow("Mouse on open", menuMouseRow);
 
-    bindCollapseToggle(layoutOverridesToggle, layoutOverridesBody);
+    bindCollapseToggle(layoutOverridesToggle, layoutOverridesBody, layoutOverridesGroup);
     layoutOverridesOuter->addWidget(layoutOverridesToggle);
     layoutOverridesOuter->addWidget(layoutOverridesBody);
     menuEditorSplit->addWidget(menuSettingsGroup);
     menuEditorSplit->addWidget(layoutOverridesGroup);
 
-    auto *slotsGroup = new QGroupBox("Wheel Slots", m_menuEditor);
-    auto *slotsLayout = new QVBoxLayout(slotsGroup);
-    m_slotList = new QListWidget(slotsGroup);
+    auto *slotsGroup = new QGroupBox(m_menuEditor);
+    auto *slotsOuter = new QVBoxLayout(slotsGroup);
+    slotsOuter->setContentsMargins(8, 8, 8, 8);
+    slotsOuter->setSpacing(6);
+    auto *slotsToggle = makeCollapseToggle("Wheel Slots", slotsGroup);
+    auto *slotsBody = new QWidget(slotsGroup);
+    auto *slotsLayout = new QVBoxLayout(slotsBody);
+    slotsLayout->setContentsMargins(0, 0, 0, 0);
+    m_slotList = new QListWidget(slotsBody);
     m_slotList->setObjectName("slotList");
-    m_slotList->setMinimumHeight(120);
+    m_slotList->setMinimumHeight(180);
+    m_slotList->setUniformItemSizes(false);
     slotsLayout->addWidget(m_slotList, 1);
 
+    // Match Action Items: Add on the left, selector on the right.
     auto *slotButtons = new QHBoxLayout();
-    auto *addSlotButton = new QPushButton("Add Slot", slotsGroup);
-    auto *removeSlotButton = new QPushButton("Remove Slot", slotsGroup);
-    auto *moveSlotUpButton = new QPushButton("Move Up", slotsGroup);
-    auto *moveSlotDownButton = new QPushButton("Move Down", slotsGroup);
-    slotButtons->addWidget(addSlotButton);
-    slotButtons->addWidget(removeSlotButton);
-    slotButtons->addWidget(moveSlotUpButton);
-    slotButtons->addWidget(moveSlotDownButton);
+    slotButtons->setSpacing(8);
+    auto *addSlotButton = new QPushButton("Add", slotsBody);
+    addSlotButton->setObjectName(QStringLiteral("listAddButton"));
+    m_slotActionCombo = new QComboBox(slotsBody);
+    m_slotActionCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_slotActionCombo->setToolTip(QStringLiteral("Action to assign when you click Add."));
+    slotButtons->addWidget(addSlotButton, 0);
+    slotButtons->addWidget(m_slotActionCombo, 1);
     slotsLayout->addLayout(slotButtons);
-
-    m_slotActionCombo = new QComboBox(slotsGroup);
-    slotsLayout->addWidget(new QLabel("Assigned Action", slotsGroup));
-    slotsLayout->addWidget(m_slotActionCombo);
+    slotsOuter->addWidget(slotsToggle);
+    slotsOuter->addWidget(slotsBody);
+    bindCollapseToggle(slotsToggle, slotsBody, slotsGroup);
     menuEditorSplit->addWidget(slotsGroup);
     menuEditorSplit->setStretchFactor(0, 0);
     menuEditorSplit->setStretchFactor(1, 0);
     menuEditorSplit->setStretchFactor(2, 1);
-    menuEditorLayout->addWidget(wrapInScrollArea(menuEditorSplit, m_menuEditor));
+    auto *menuEditorHost = installTopPackHost(menuEditorSplit);
+    menuEditorLayout->addWidget(wrapInScrollArea(menuEditorHost, m_menuEditor));
+    packSplitterSectionsToTop(menuEditorSplit);
 
     m_actionEditor = new QWidget(m_editorStack);
     m_actionEditor->setObjectName("actionEditor");
@@ -694,12 +991,17 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     auto *actionEditorSplit = new QSplitter(Qt::Vertical);
     actionEditorSplit->setChildrenCollapsible(false);
 
-    auto *actionSettingsGroup = new QGroupBox("Action Settings", m_actionEditor);
-    auto *actionForm = new QFormLayout(actionSettingsGroup);
-    m_actionNameEdit = new QLineEdit(actionSettingsGroup);
+    auto *actionSettingsGroup = new QGroupBox(m_actionEditor);
+    auto *actionSettingsOuter = new QVBoxLayout(actionSettingsGroup);
+    actionSettingsOuter->setContentsMargins(8, 8, 8, 8);
+    actionSettingsOuter->setSpacing(6);
+    auto *actionSettingsToggle = makeCollapseToggle("Action Settings", actionSettingsGroup);
+    auto *actionSettingsBody = new QWidget(actionSettingsGroup);
+    auto *actionForm = new QFormLayout(actionSettingsBody);
+    m_actionNameEdit = new QLineEdit(actionSettingsBody);
     actionForm->addRow("Action Name", m_actionNameEdit);
 
-    auto *iconRow = new QWidget(actionSettingsGroup);
+    auto *iconRow = new QWidget(actionSettingsBody);
     auto *iconRowLayout = new QHBoxLayout(iconRow);
     iconRowLayout->setContentsMargins(0, 0, 0, 0);
     m_actionIconEdit = new QLineEdit(iconRow);
@@ -711,36 +1013,52 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     iconRowLayout->addWidget(m_clearActionIconButton);
     actionForm->addRow("Icon", iconRow);
 
-    m_actionIconPreview = new QLabel(actionSettingsGroup);
+    m_actionIconPreview = new QLabel(actionSettingsBody);
     m_actionIconPreview->setObjectName("actionIconPreview");
     m_actionIconPreview->setFixedSize(48, 48);
     m_actionIconPreview->setAlignment(Qt::AlignCenter);
     actionForm->addRow("Preview", m_actionIconPreview);
 
-    m_actionChannelSpin = new QSpinBox(actionSettingsGroup);
+    m_actionChannelSpin = new QSpinBox(actionSettingsBody);
     m_actionChannelSpin->setRange(0, 1000000);
     m_actionChannelSpin->setToolTip(
         "0 lets this action run at the same time as others. Any other number shares a line "
         "with actions using that same number — only one of those runs at a time.");
     actionForm->addRow("Run Channel", m_actionChannelSpin);
-    m_actionChannelHelpLabel = new QLabel(actionSettingsGroup);
+    m_actionChannelHelpLabel = new QLabel(actionSettingsBody);
     m_actionChannelHelpLabel->setObjectName("actionChannelHelp");
     m_actionChannelHelpLabel->setWordWrap(true);
     actionForm->addRow("", m_actionChannelHelpLabel);
-    m_actionSequenceLabel = new QLabel(actionSettingsGroup);
+    m_actionSequenceLabel = new QLabel(actionSettingsBody);
     m_actionSequenceLabel->setWordWrap(true);
     actionForm->addRow("Sequence", m_actionSequenceLabel);
+    actionSettingsOuter->addWidget(actionSettingsToggle);
+    actionSettingsOuter->addWidget(actionSettingsBody);
+    bindCollapseToggle(actionSettingsToggle, actionSettingsBody, actionSettingsGroup);
     actionEditorSplit->addWidget(actionSettingsGroup);
 
-    auto *itemsGroup = new QGroupBox("Action Items", m_actionEditor);
-    auto *itemsLayout = new QVBoxLayout(itemsGroup);
-    m_actionItemList = new QListWidget(itemsGroup);
+    auto *itemsGroup = new QGroupBox(m_actionEditor);
+    auto *itemsOuter = new QVBoxLayout(itemsGroup);
+    itemsOuter->setContentsMargins(8, 8, 8, 8);
+    itemsOuter->setSpacing(6);
+    auto *itemsToggle = makeCollapseToggle("Action Items", itemsGroup);
+    auto *itemsBody = new QWidget(itemsGroup);
+    auto *itemsLayout = new QVBoxLayout(itemsBody);
+    itemsLayout->setContentsMargins(0, 0, 0, 0);
+    m_actionItemList = new QListWidget(itemsBody);
     m_actionItemList->setObjectName("actionItemList");
-    m_actionItemList->setMinimumHeight(140);
+    m_actionItemList->setMinimumHeight(180);
+    m_actionItemList->setUniformItemSizes(false);
     itemsLayout->addWidget(m_actionItemList, 1);
 
+    // Match Wheel Slots: Add on the left, type selector on the right.
     auto *itemButtons = new QHBoxLayout();
-    m_newItemTypeCombo = new QComboBox(itemsGroup);
+    itemButtons->setSpacing(8);
+    auto *addItemButton = new QPushButton("Add", itemsBody);
+    addItemButton->setObjectName(QStringLiteral("listAddButton"));
+    m_newItemTypeCombo = new QComboBox(itemsBody);
+    m_newItemTypeCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_newItemTypeCombo->setToolTip(QStringLiteral("Item type to add."));
     // Grouped for scanning: input, timing, navigation, history, cancel, advanced.
     const auto addItemType = [this](const QString &label, const QString &typeId)
     {
@@ -760,16 +1078,12 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     addItemType("Cancel", "cancel");
     addItemType("Socket Send", "socket");
     addItemType("Custom Script/App (Advanced)", "script");
-    auto *addItemButton = new QPushButton("Add Item", itemsGroup);
-    auto *removeItemButton = new QPushButton("Remove Item", itemsGroup);
-    auto *moveItemUpButton = new QPushButton("Move Up", itemsGroup);
-    auto *moveItemDownButton = new QPushButton("Move Down", itemsGroup);
-    itemButtons->addWidget(m_newItemTypeCombo);
-    itemButtons->addWidget(addItemButton);
-    itemButtons->addWidget(removeItemButton);
-    itemButtons->addWidget(moveItemUpButton);
-    itemButtons->addWidget(moveItemDownButton);
+    itemButtons->addWidget(addItemButton, 0);
+    itemButtons->addWidget(m_newItemTypeCombo, 1);
     itemsLayout->addLayout(itemButtons);
+    itemsOuter->addWidget(itemsToggle);
+    itemsOuter->addWidget(itemsBody);
+    bindCollapseToggle(itemsToggle, itemsBody, itemsGroup);
     actionEditorSplit->addWidget(itemsGroup);
 
     m_itemDetailStack = new QStackedWidget(m_actionEditor);
@@ -1022,19 +1336,29 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     m_itemDetailStack->addWidget(m_itemSocketPage);
     m_itemDetailStack->addWidget(m_itemSearchPage);
     m_itemDetailStack->addWidget(m_itemKeyReleasePage);
-    auto *detailGroup = new QGroupBox("Item Details", m_actionEditor);
-    auto *detailLayout = new QVBoxLayout(detailGroup);
-    detailLayout->addWidget(m_itemDetailStack);
+    auto *detailGroup = new QGroupBox(m_actionEditor);
+    auto *detailOuter = new QVBoxLayout(detailGroup);
+    detailOuter->setContentsMargins(8, 8, 8, 8);
+    detailOuter->setSpacing(6);
+    auto *detailToggle = makeCollapseToggle("Item Details", detailGroup);
+    detailOuter->addWidget(detailToggle);
+    detailOuter->addWidget(m_itemDetailStack);
+    bindCollapseToggle(detailToggle, m_itemDetailStack, detailGroup);
     actionEditorSplit->addWidget(detailGroup);
     actionEditorSplit->setStretchFactor(0, 0);
     actionEditorSplit->setStretchFactor(1, 1);
     actionEditorSplit->setStretchFactor(2, 1);
-    // Guarantee drag slack: keep the splitter taller than its sections'
-    // combined minimums, otherwise every section pins at its minimum and the
-    // handles cannot move. The scroll area absorbs the surplus height.
-    actionEditorSplit->setMinimumHeight(
+    // Guarantee drag slack when expanded: keep the splitter taller than its
+    // sections' combined minimums so handles can move. Collapsed packing
+    // clears this minimum so headers can sit at the top.
+    actionEditorSplit->setProperty(
+        kExpandedMinHeightProperty,
         actionEditorSplit->minimumSizeHint().height() + 240);
-    actionEditorLayout->addWidget(wrapInScrollArea(actionEditorSplit, m_actionEditor));
+    actionEditorSplit->setMinimumHeight(
+        actionEditorSplit->property(kExpandedMinHeightProperty).toInt());
+    auto *actionEditorHost = installTopPackHost(actionEditorSplit);
+    actionEditorLayout->addWidget(wrapInScrollArea(actionEditorHost, m_actionEditor));
+    packSplitterSectionsToTop(actionEditorSplit);
 
     m_editorStack->addWidget(m_emptyEditor);
     m_editorStack->addWidget(m_menuEditor);
@@ -1098,6 +1422,8 @@ SettingsWindow::SettingsWindow(QWidget *parent)
                     updateKeystrokeButtonText();
                 } });
 
+    connect(m_menuSearchEdit, &QLineEdit::textChanged, this, [this](const QString &)
+            { applyMenuListFilter(); });
     connect(m_menuList, &QListWidget::currentRowChanged, this, [this](int row)
             {
                 if (row >= 0)
@@ -1110,6 +1436,8 @@ SettingsWindow::SettingsWindow(QWidget *parent)
                 {
                     setSelectedMenu(m_menuList->row(item));
                 } });
+    connect(m_actionSearchEdit, &QLineEdit::textChanged, this, [this](const QString &)
+            { applyActionListFilter(); });
     connect(m_actionList, &QListWidget::currentRowChanged, this, [this](int row)
             {
                 if (row >= 0)
@@ -1307,60 +1635,24 @@ SettingsWindow::SettingsWindow(QWidget *parent)
                 {
                     return;
                 }
-                if (m_actions.empty())
+                if (m_actions.empty() || m_slotActionCombo->count() <= 0)
                 {
                     QMessageBox::information(this, "No Actions", "Create an action first, then assign it to a menu slot.");
                     return;
                 }
-                m_menus[menuIndex].addActionId(-1, m_actions.front().id());
-                refreshMenuEditor(); });
-    connect(removeSlotButton, &QPushButton::clicked, this, [this]()
-            {
-                const int menuIndex = currentMenuIndex();
-                const int slotIndex = m_slotList->currentRow();
-                if (menuIndex >= 0 && slotIndex >= 0)
+                const QString actionId = m_slotActionCombo->currentData().toString();
+                if (actionId.isEmpty())
                 {
-                    m_menus[menuIndex].removeAction(slotIndex);
-                    refreshMenuEditor();
-                } });
-    connect(moveSlotUpButton, &QPushButton::clicked, this, [this]()
-            {
-                const int menuIndex = currentMenuIndex();
-                const int slotIndex = m_slotList->currentRow();
-                if (menuIndex >= 0 && slotIndex > 0)
-                {
-                    m_menus[menuIndex].moveActionId(slotIndex, slotIndex - 1);
-                    refreshMenuEditor();
-                    m_slotList->setCurrentRow(slotIndex - 1);
-                } });
-    connect(moveSlotDownButton, &QPushButton::clicked, this, [this]()
-            {
-                const int menuIndex = currentMenuIndex();
-                const int slotIndex = m_slotList->currentRow();
-                if (menuIndex >= 0 && slotIndex >= 0 && slotIndex + 1 < m_menus[menuIndex].actionCount())
-                {
-                    m_menus[menuIndex].moveActionId(slotIndex, slotIndex + 1);
-                    refreshMenuEditor();
-                    m_slotList->setCurrentRow(slotIndex + 1);
-                } });
+                    return;
+                }
+                m_menus[menuIndex].addActionId(-1, actionId.toStdString());
+                refreshMenuEditor();
+                m_slotList->setCurrentRow(m_slotList->count() - 1);
+            });
     connect(m_slotList, &QListWidget::currentRowChanged, this, [this](int)
             {
-                refreshSlotActionCombo(); });
-    connect(m_slotActionCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int comboIndex)
-            {
-                if (m_isRefreshing)
-                {
-                    return;
-                }
-                const int menuIndex = currentMenuIndex();
-                const int slotIndex = m_slotList->currentRow();
-                if (menuIndex < 0 || slotIndex < 0 || comboIndex < 0)
-                {
-                    return;
-                }
-                const QString actionId = m_slotActionCombo->itemData(comboIndex).toString();
-                m_menus[menuIndex].setActionId(slotIndex, actionId.toStdString());
-                refreshSlotList(); });
+                syncReorderableListRowSelection(m_slotList);
+            });
 
     connect(m_actionNameEdit, &QLineEdit::textEdited, this, [this](const QString &text)
             {
@@ -1503,37 +1795,9 @@ SettingsWindow::SettingsWindow(QWidget *parent)
                 m_actions[actionIndex].addItem(-1, std::move(item));
                 refreshActionEditor();
                 m_actionItemList->setCurrentRow(m_actions[actionIndex].itemCount() - 1); });
-    connect(removeItemButton, &QPushButton::clicked, this, [this]()
-            {
-                const int actionIndex = currentActionIndex();
-                const int itemIndex = currentActionItemIndex();
-                if (actionIndex >= 0 && itemIndex >= 0)
-                {
-                    m_actions[actionIndex].removeItem(itemIndex);
-                    refreshActionEditor();
-                } });
-    connect(moveItemUpButton, &QPushButton::clicked, this, [this]()
-            {
-                const int actionIndex = currentActionIndex();
-                const int itemIndex = currentActionItemIndex();
-                if (actionIndex >= 0 && itemIndex > 0)
-                {
-                    m_actions[actionIndex].moveItem(itemIndex, itemIndex - 1);
-                    refreshActionEditor();
-                    m_actionItemList->setCurrentRow(itemIndex - 1);
-                } });
-    connect(moveItemDownButton, &QPushButton::clicked, this, [this]()
-            {
-                const int actionIndex = currentActionIndex();
-                const int itemIndex = currentActionItemIndex();
-                if (actionIndex >= 0 && itemIndex >= 0 && itemIndex + 1 < m_actions[actionIndex].itemCount())
-                {
-                    m_actions[actionIndex].moveItem(itemIndex, itemIndex + 1);
-                    refreshActionEditor();
-                    m_actionItemList->setCurrentRow(itemIndex + 1);
-                } });
     connect(m_actionItemList, &QListWidget::currentRowChanged, this, [this](int)
             {
+                syncReorderableListRowSelection(m_actionItemList);
                 refreshItemDetail(); });
     connect(m_launchPresetCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int comboIndex)
             {
@@ -2214,6 +2478,7 @@ void SettingsWindow::refreshMenuList()
     {
         m_menuList->addItem(QString::fromStdString(menu.name()));
     }
+    applyMenuListFilter();
     if (selected >= 0 && selected < m_menuList->count())
     {
         m_menuList->setCurrentRow(selected);
@@ -2234,9 +2499,54 @@ void SettingsWindow::refreshActionList()
         }
         m_actionList->addItem(label);
     }
+    applyActionListFilter();
     if (selected >= 0 && selected < m_actionList->count())
     {
         m_actionList->setCurrentRow(selected);
+    }
+}
+
+void SettingsWindow::applyMenuListFilter()
+{
+    if (m_menuList == nullptr)
+    {
+        return;
+    }
+
+    const QString needle = m_menuSearchEdit != nullptr
+                               ? m_menuSearchEdit->text().trimmed()
+                               : QString();
+    for (int row = 0; row < m_menuList->count(); ++row)
+    {
+        QListWidgetItem *item = m_menuList->item(row);
+        if (item == nullptr)
+        {
+            continue;
+        }
+        const bool match = needle.isEmpty() || item->text().contains(needle, Qt::CaseInsensitive);
+        item->setHidden(!match);
+    }
+}
+
+void SettingsWindow::applyActionListFilter()
+{
+    if (m_actionList == nullptr)
+    {
+        return;
+    }
+
+    const QString needle = m_actionSearchEdit != nullptr
+                               ? m_actionSearchEdit->text().trimmed()
+                               : QString();
+    for (int row = 0; row < m_actionList->count(); ++row)
+    {
+        QListWidgetItem *item = m_actionList->item(row);
+        if (item == nullptr)
+        {
+            continue;
+        }
+        const bool match = needle.isEmpty() || item->text().contains(needle, Qt::CaseInsensitive);
+        item->setHidden(!match);
     }
 }
 
@@ -2609,9 +2919,11 @@ void SettingsWindow::refreshSlotList()
     const int selected = m_slotList->currentRow();
     m_slotList->clear();
     const std::vector<std::string> &actionIds = m_menus[menuIndex].actionIds();
-    for (const std::string &actionId : actionIds)
+    const int count = static_cast<int>(actionIds.size());
+    for (int slotIndex = 0; slotIndex < count; ++slotIndex)
     {
-        QString label = "Missing Action";
+        const std::string &actionId = actionIds[slotIndex];
+        QString label = QStringLiteral("Missing Action");
         for (const Action &action : m_actions)
         {
             if (action.id() == actionId)
@@ -2620,7 +2932,46 @@ void SettingsWindow::refreshSlotList()
                 break;
             }
         }
-        m_slotList->addItem(label);
+
+        auto *listItem = new QListWidgetItem(m_slotList);
+        ReorderableListRow row = makeReorderableListRow(m_slotList, label);
+        row.moveUpButton->setEnabled(slotIndex > 0);
+        row.moveDownButton->setEnabled(slotIndex + 1 < count);
+        listItem->setSizeHint(QSize(row.widget->sizeHint().width(), row.widget->height()));
+        m_slotList->setItemWidget(listItem, row.widget);
+
+        connect(row.moveUpButton, &QToolButton::clicked, this, [this, slotIndex]()
+                {
+                    const int menuIndex = currentMenuIndex();
+                    if (menuIndex < 0 || slotIndex <= 0)
+                    {
+                        return;
+                    }
+                    m_menus[menuIndex].moveActionId(slotIndex, slotIndex - 1);
+                    refreshMenuEditor();
+                    m_slotList->setCurrentRow(slotIndex - 1);
+                });
+        connect(row.moveDownButton, &QToolButton::clicked, this, [this, slotIndex, count]()
+                {
+                    const int menuIndex = currentMenuIndex();
+                    if (menuIndex < 0 || slotIndex < 0 || slotIndex + 1 >= count)
+                    {
+                        return;
+                    }
+                    m_menus[menuIndex].moveActionId(slotIndex, slotIndex + 1);
+                    refreshMenuEditor();
+                    m_slotList->setCurrentRow(slotIndex + 1);
+                });
+        connect(row.removeButton, &QToolButton::clicked, this, [this, slotIndex]()
+                {
+                    const int menuIndex = currentMenuIndex();
+                    if (menuIndex < 0 || slotIndex < 0)
+                    {
+                        return;
+                    }
+                    m_menus[menuIndex].removeAction(slotIndex);
+                    refreshMenuEditor();
+                });
     }
     if (selected >= 0 && selected < m_slotList->count())
     {
@@ -2630,6 +2981,7 @@ void SettingsWindow::refreshSlotList()
     {
         m_slotList->setCurrentRow(0);
     }
+    syncReorderableListRowSelection(m_slotList);
 }
 
 void SettingsWindow::refreshActionItemList()
@@ -2643,9 +2995,49 @@ void SettingsWindow::refreshActionItemList()
     QSignalBlocker blocker(m_actionItemList);
     const int selected = currentActionItemIndex();
     m_actionItemList->clear();
-    for (const auto &item : m_actions[actionIndex].items())
+    const int count = m_actions[actionIndex].itemCount();
+    for (int itemIndex = 0; itemIndex < count; ++itemIndex)
     {
-        m_actionItemList->addItem(describeActionItem(item.get()));
+        const ActionItem *item = m_actions[actionIndex].item(itemIndex);
+        auto *listItem = new QListWidgetItem(m_actionItemList);
+        ReorderableListRow row = makeReorderableListRow(m_actionItemList, describeActionItem(item));
+        row.moveUpButton->setEnabled(itemIndex > 0);
+        row.moveDownButton->setEnabled(itemIndex + 1 < count);
+        listItem->setSizeHint(QSize(row.widget->sizeHint().width(), row.widget->height()));
+        m_actionItemList->setItemWidget(listItem, row.widget);
+
+        connect(row.moveUpButton, &QToolButton::clicked, this, [this, itemIndex]()
+                {
+                    const int actionIndex = currentActionIndex();
+                    if (actionIndex < 0 || itemIndex <= 0)
+                    {
+                        return;
+                    }
+                    m_actions[actionIndex].moveItem(itemIndex, itemIndex - 1);
+                    refreshActionEditor();
+                    m_actionItemList->setCurrentRow(itemIndex - 1);
+                });
+        connect(row.moveDownButton, &QToolButton::clicked, this, [this, itemIndex, count]()
+                {
+                    const int actionIndex = currentActionIndex();
+                    if (actionIndex < 0 || itemIndex < 0 || itemIndex + 1 >= count)
+                    {
+                        return;
+                    }
+                    m_actions[actionIndex].moveItem(itemIndex, itemIndex + 1);
+                    refreshActionEditor();
+                    m_actionItemList->setCurrentRow(itemIndex + 1);
+                });
+        connect(row.removeButton, &QToolButton::clicked, this, [this, itemIndex]()
+                {
+                    const int actionIndex = currentActionIndex();
+                    if (actionIndex < 0 || itemIndex < 0)
+                    {
+                        return;
+                    }
+                    m_actions[actionIndex].removeItem(itemIndex);
+                    refreshActionEditor();
+                });
     }
     if (selected >= 0 && selected < m_actionItemList->count())
     {
@@ -2655,6 +3047,7 @@ void SettingsWindow::refreshActionItemList()
     {
         m_actionItemList->setCurrentRow(0);
     }
+    syncReorderableListRowSelection(m_actionItemList);
 }
 
 void SettingsWindow::refreshActionSummary()
@@ -2711,26 +3104,24 @@ void SettingsWindow::refreshActionIconPreview()
 
 void SettingsWindow::refreshSlotActionCombo()
 {
+    // Footer combo picks which action Add will insert. Slots are fixed after
+    // add; change one by removing it and adding again.
     QSignalBlocker blocker(m_slotActionCombo);
-    m_isRefreshing = true;
+    const QString previousId = m_slotActionCombo->currentData().toString();
     m_slotActionCombo->clear();
     for (const Action &action : m_actions)
     {
         m_slotActionCombo->addItem(QString::fromStdString(action.name()), QString::fromStdString(action.id()));
     }
-
-    const int menuIndex = currentMenuIndex();
-    const int slotIndex = m_slotList->currentRow();
-    if (menuIndex >= 0 && slotIndex >= 0)
+    const int previousIndex = m_slotActionCombo->findData(previousId);
+    if (previousIndex >= 0)
     {
-        const QString currentId = QString::fromStdString(m_menus[menuIndex].actionId(slotIndex));
-        const int comboIndex = m_slotActionCombo->findData(currentId);
-        if (comboIndex >= 0)
-        {
-            m_slotActionCombo->setCurrentIndex(comboIndex);
-        }
+        m_slotActionCombo->setCurrentIndex(previousIndex);
     }
-    m_isRefreshing = false;
+    else if (m_slotActionCombo->count() > 0)
+    {
+        m_slotActionCombo->setCurrentIndex(0);
+    }
 }
 
 void SettingsWindow::refreshMenuTargetCombo()

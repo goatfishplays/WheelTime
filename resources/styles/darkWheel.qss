@@ -175,6 +175,10 @@ QGroupBox {
     color: #cccccc;
 }
 
+QGroupBox#collapsibleSection {
+    margin-top: 0;
+}
+
 QGroupBox::title {
     subcontrol-origin: margin;
     left: 10px;
@@ -211,6 +215,87 @@ QListWidget::item:selected {
     background-color: #094771;
     border-color: #0e639c;
     color: #ffffff;
+}
+
+QListWidget#slotList::item,
+QListWidget#actionItemList::item {
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: 3px 0;
+}
+
+QListWidget#slotList::item:hover,
+QListWidget#actionItemList::item:hover,
+QListWidget#slotList::item:selected,
+QListWidget#actionItemList::item:selected {
+    background: transparent;
+    border: none;
+}
+
+QWidget#reorderableListRow {
+    background-color: #2d2d30;
+    border: 1px solid #3e3e42;
+    border-radius: 6px;
+}
+
+QWidget#reorderableListRow[selected="true"] {
+    background-color: #094771;
+    border-color: #0e639c;
+}
+
+QPushButton#listAddButton {
+    min-width: 72px;
+    padding: 6px 14px;
+}
+
+QLabel#reorderableListRowLabel {
+    background: transparent;
+    color: #e0e0e0;
+    padding: 0;
+    margin: 0;
+    font-size: 13px;
+}
+
+QWidget#reorderableListRow[selected="true"] QLabel#reorderableListRowLabel {
+    color: #ffffff;
+}
+
+QToolButton#listRowButton,
+QToolButton#listRowRemoveButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0;
+    margin: 0;
+    color: #cccccc;
+}
+
+QToolButton#listRowButton:hover,
+QToolButton#listRowRemoveButton:hover {
+    background-color: #3e3e42;
+    border-color: #555555;
+    color: #ffffff;
+}
+
+QWidget#reorderableListRow[selected="true"] QToolButton#listRowButton,
+QWidget#reorderableListRow[selected="true"] QToolButton#listRowRemoveButton {
+    color: #e0e0e0;
+}
+
+QToolButton#listRowButton:disabled {
+    color: #666666;
+}
+
+QToolButton#listRowRemoveButton {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+QToolButton#listRowRemoveButton:hover {
+    background-color: #5a1d1d;
+    border-color: #a12626;
+    color: #ffb4b4;
 }
 
 QLineEdit,

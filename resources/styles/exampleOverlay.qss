@@ -16,6 +16,8 @@
  *   QToolButton#wheelActionButton    slot buttons (also [selectedAction])
  *   QWidget#settingsWindow           settings editor
  *   QWidget#settingsOverlayHost      dimmer behind settings
+ *   QGroupBox#collapsibleSection     settings section frame (title on the toggle)
+ *   QToolButton#sectionCollapseToggle settings section expand/collapse header
  *   QWidget#searchOverlayHost        dimmer behind search
  *   QWidget#searchPanel              search palette
  *   QLineEdit#searchInput

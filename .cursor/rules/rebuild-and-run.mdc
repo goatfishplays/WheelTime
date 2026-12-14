@@ -1,0 +1,16 @@
+---
+description: Rebuild and relaunch WheelTime after code/style changes
+alwaysApply: true
+---
+
+# Rebuild And Run After Changes
+
+When you finish a turn that changed anything under `app/`, `launcher/`, `platform/`, or `resources/` (C++, headers, QSS, etc.), end by rebuilding and relaunching:
+
+```powershell
+.\scripts\rebuild-and-run.cmd
+```
+
+- Do this yourself via the Shell tool; do not only tell the user to run it.
+- Skip for docs-only, comment-only planning, or questions with no file edits.
+- If the exe is locked / link fails, stop WheelTime and retry the same script once.
