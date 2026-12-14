@@ -27,6 +27,8 @@ qt_add_resources(${PROJECT_NAME} "target"
         "${CMAKE_SOURCE_DIR}/resources/styles/defaultWheel.qss"
         "${CMAKE_SOURCE_DIR}/resources/styles/darkWheel.qss"
         "${CMAKE_SOURCE_DIR}/resources/styles/exampleOverlay.qss"
+        "${CMAKE_SOURCE_DIR}/resources/styles/combo-chevron-dark.svg"
+        "${CMAKE_SOURCE_DIR}/resources/styles/combo-chevron-light.svg"
 )
 
 qt_add_resources(${PROJECT_NAME} "icons"

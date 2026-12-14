@@ -217,8 +217,7 @@ QListWidget::item:selected {
     color: #102b43;
 }
 
-QListWidget#slotList::item,
-QListWidget#actionItemList::item {
+QListWidget#slotList::item {
     background: transparent;
     border: none;
     padding: 0;
@@ -226,11 +225,18 @@ QListWidget#actionItemList::item {
 }
 
 QListWidget#slotList::item:hover,
-QListWidget#actionItemList::item:hover,
-QListWidget#slotList::item:selected,
-QListWidget#actionItemList::item:selected {
+QListWidget#slotList::item:selected {
     background: transparent;
     border: none;
+}
+
+QScrollArea#actionItemList {
+    background: transparent;
+    border: none;
+}
+
+QWidget#actionItemListHost {
+    background: transparent;
 }
 
 QWidget#reorderableListRow {
@@ -262,6 +268,7 @@ QWidget#reorderableListRow[selected="true"] QLabel#reorderableListRowLabel {
 }
 
 QToolButton#listRowButton,
+QToolButton#actionItemExpandToggle,
 QToolButton#listRowRemoveButton {
     background: transparent;
     border: 1px solid transparent;
@@ -272,6 +279,7 @@ QToolButton#listRowRemoveButton {
 }
 
 QToolButton#listRowButton:hover,
+QToolButton#actionItemExpandToggle:hover,
 QToolButton#listRowRemoveButton:hover {
     background-color: #e4eef7;
     border-color: #b5cade;
@@ -279,12 +287,30 @@ QToolButton#listRowRemoveButton:hover {
 }
 
 QWidget#reorderableListRow[selected="true"] QToolButton#listRowButton,
+QWidget#reorderableListRow[selected="true"] QToolButton#actionItemExpandToggle,
 QWidget#reorderableListRow[selected="true"] QToolButton#listRowRemoveButton {
     color: #17314a;
 }
 
-QToolButton#listRowButton:disabled {
+QToolButton#listRowButton:disabled,
+QToolButton#actionItemExpandToggle:disabled {
     color: #9bb0c3;
+}
+
+QWidget#actionItemDetailHost {
+    background-color: rgba(16, 43, 67, 0.05);
+    border-top: 1px solid #c5d6e6;
+    border-radius: 4px;
+}
+
+QWidget#reorderableListRow[selected="true"] QWidget#actionItemDetailHost {
+    border-top-color: #7eb0db;
+    background-color: rgba(16, 43, 67, 0.08);
+}
+
+QLabel#actionItemDetailPlaceholder {
+    color: #5a738a;
+    padding: 4px 2px;
 }
 
 QToolButton#listRowRemoveButton {
@@ -332,6 +358,31 @@ QComboBox QAbstractItemView {
     border: 1px solid #adc3d8;
     selection-background-color: #cfe4fb;
     selection-color: #102b43;
+}
+
+/* Keep the arrow, drop the square button that clips the rounded corners. */
+QComboBox {
+    padding-right: 28px;
+}
+
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 22px;
+    border: none;
+    background: transparent;
+    border-top-right-radius: 7px;
+    border-bottom-right-radius: 7px;
+}
+
+QComboBox::drop-down:hover {
+    background: transparent;
+}
+
+QComboBox::down-arrow {
+    image: url(:/styles/combo-chevron-light.svg);
+    width: 10px;
+    height: 6px;
 }
 
 QPushButton {

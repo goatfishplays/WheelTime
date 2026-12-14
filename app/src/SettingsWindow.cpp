@@ -23,10 +23,12 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSplitter>
 #include <QStyle>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -65,6 +67,118 @@ namespace
         if (win)
             mask |= 0x0008;
         return mask;
+    }
+
+    void fillKeystrokeKeyCombo(QComboBox *combo, const std::function<QString(int)> &keyDisplayName)
+    {
+        if (combo == nullptr)
+        {
+            return;
+        }
+
+        combo->clear();
+        for (int key = 'A'; key <= 'Z'; ++key)
+        {
+            combo->addItem(QString(QChar(key)), key);
+        }
+        for (int key = '0'; key <= '9'; ++key)
+        {
+            combo->addItem(QString(QChar(key)), key);
+        }
+
+        const std::vector<int> navKeys = {
+            0x0D, 0x09, 0x1B, 0x20, 0x08, 0x2E, 0x2D, 0x25, 0x26, 0x27, 0x28,
+            0x24, 0x23, 0x21, 0x22, 0x14, 0x90, 0x91, 0x2C, 0x13, 0x5D,
+        };
+        for (int key : navKeys)
+        {
+            combo->addItem(keyDisplayName(key), key);
+        }
+
+        for (int key = 0x70; key <= 0x87; ++key)
+        {
+            combo->addItem(keyDisplayName(key), key);
+        }
+
+        const std::vector<int> symbolKeys = {
+            0xBD, 0xBB, 0xBA, 0xDE, 0xBC, 0xBE, 0xBF, 0xC0, 0xDB, 0xDD, 0xDC,
+        };
+        for (int key : symbolKeys)
+        {
+            combo->addItem(keyDisplayName(key), key);
+        }
+
+        for (int key = 0x60; key <= 0x69; ++key)
+        {
+            combo->addItem(keyDisplayName(key), key);
+        }
+        const std::vector<int> numpadOps = {0x6A, 0x6B, 0x6D, 0x6E, 0x6F};
+        for (int key : numpadOps)
+        {
+            combo->addItem(keyDisplayName(key), key);
+        }
+
+        const std::vector<int> mediaKeys = {
+            0xB3, 0xB0, 0xB1, 0xB2, 0xAF, 0xAE, 0xAD, 0xB5,
+        };
+        for (int key : mediaKeys)
+        {
+            combo->addItem(QString("Media: %1").arg(keyDisplayName(key)), key);
+        }
+
+        const std::vector<int> browserKeys = {
+            0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xB4, 0xB6, 0xB7,
+        };
+        for (int key : browserKeys)
+        {
+            combo->addItem(keyDisplayName(key), key);
+        }
+    }
+
+    void clearLayoutWidgets(QLayout *layout)
+    {
+        if (layout == nullptr)
+        {
+            return;
+        }
+        while (QLayoutItem *item = layout->takeAt(0))
+        {
+            if (QWidget *widget = item->widget())
+            {
+                widget->deleteLater();
+            }
+            delete item;
+        }
+    }
+
+    void setCancelChannelRowVisible(QFormLayout *form, QSpinBox *channelSpin, CancelLevel level)
+    {
+        const bool needsChannel =
+            level == CancelLevel::MostRecent || level == CancelLevel::Channel;
+        channelSpin->setVisible(needsChannel);
+        if (form != nullptr)
+        {
+            if (QWidget *label = form->labelForField(channelSpin))
+            {
+                label->setVisible(needsChannel);
+            }
+        }
+    }
+
+    QString cancelHelpForLevel(CancelLevel level)
+    {
+        if (level == CancelLevel::MostRecent)
+        {
+            return QStringLiteral(
+                "Cancels the most recently submitted action on the chosen channel. "
+                "Use channel 0 for the most recent action on any channel. "
+                "Never cancels the action that contains this item.");
+        }
+        if (level == CancelLevel::Channel)
+        {
+            return QStringLiteral("Cancels every cancelable action on the chosen channel.");
+        }
+        return QStringLiteral("Cancels every cancelable action.");
     }
 
     QString slugify(const QString &seed, const QString &prefix)
@@ -349,6 +463,172 @@ namespace
         return row;
     }
 
+    struct ActionItemListRow
+    {
+        QWidget *widget{nullptr};
+        QToolButton *expandToggle{nullptr};
+        QLabel *label{nullptr};
+        QToolButton *moveUpButton{nullptr};
+        QToolButton *moveDownButton{nullptr};
+        QToolButton *removeButton{nullptr};
+        QWidget *detailHost{nullptr};
+        QVBoxLayout *detailLayout{nullptr};
+    };
+
+    /// @brief QStackedWidget that sizes to the current page instead of the tallest.
+    /// Plain QStackedLayout still mins/hints to the max of every page, which left
+    /// random bottom padding after opening a taller item type then a shorter one.
+    class ShrinkingStackedWidget final : public QStackedWidget
+    {
+    public:
+        explicit ShrinkingStackedWidget(QWidget *parent = nullptr)
+            : QStackedWidget(parent)
+        {
+            setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
+            connect(this, &QStackedWidget::currentChanged, this, [this](int)
+                    { shrinkToCurrentPage(); });
+            connect(this, &QStackedWidget::widgetRemoved, this, [this](int)
+                    { shrinkToCurrentPage(); });
+        }
+
+        QSize sizeHint() const override
+        {
+            if (QWidget *page = currentWidget())
+            {
+                return page->sizeHint();
+            }
+            return QSize(0, 0);
+        }
+
+        QSize minimumSizeHint() const override
+        {
+            if (QWidget *page = currentWidget())
+            {
+                return page->minimumSizeHint();
+            }
+            return QSize(0, 0);
+        }
+
+        void shrinkToCurrentPage()
+        {
+            const int current = currentIndex();
+            for (int i = 0; i < count(); ++i)
+            {
+                QWidget *page = widget(i);
+                if (page == nullptr)
+                {
+                    continue;
+                }
+                // Ignored pages drop out of QStackedLayout's max-size calculation.
+                if (i == current)
+                {
+                    page->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+                    page->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+                }
+                else
+                {
+                    page->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+                }
+            }
+            updateGeometry();
+            if (QWidget *host = parentWidget())
+            {
+                host->updateGeometry();
+            }
+        }
+    };
+
+    /// @brief Expandable action-item row: header controls + inline detail host.
+    /// Collapsed chrome matches wheel-slot rows (fixed header height, tight margins).
+    ActionItemListRow makeActionItemListRow(QWidget *parent, const QString &labelText)
+    {
+        ActionItemListRow row;
+        row.widget = new QWidget(parent);
+        row.widget->setObjectName(QStringLiteral("reorderableListRow"));
+        row.widget->setAttribute(Qt::WA_StyledBackground, true);
+        row.widget->setProperty("selected", false);
+        auto *outer = new QVBoxLayout(row.widget);
+        outer->setContentsMargins(0, 0, 0, 0);
+        outer->setSpacing(0);
+
+        auto *header = new QWidget(row.widget);
+        header->setObjectName(QStringLiteral("actionItemRowHeader"));
+        auto *headerLayout = new QHBoxLayout(header);
+        // Match makeReorderableListRow so collapsed text/icons stay centered.
+        headerLayout->setContentsMargins(14, 10, 10, 10);
+        headerLayout->setSpacing(6);
+        headerLayout->setAlignment(Qt::AlignVCenter);
+
+        const auto makeRowButton = [&](Qt::ArrowType arrow, const QString &objectName,
+                                       const QString &tooltip) -> QToolButton *
+        {
+            auto *button = new QToolButton(header);
+            button->setObjectName(objectName);
+            button->setAutoRaise(true);
+            button->setCursor(Qt::PointingHandCursor);
+            button->setFocusPolicy(Qt::NoFocus);
+            button->setFixedSize(28, 28);
+            button->setToolTip(tooltip);
+            if (arrow == Qt::NoArrow)
+            {
+                button->setText(QStringLiteral("×"));
+                button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+            }
+            else
+            {
+                button->setArrowType(arrow);
+                button->setToolButtonStyle(Qt::ToolButtonIconOnly);
+            }
+            return button;
+        };
+
+        row.expandToggle = makeRowButton(Qt::RightArrow, QStringLiteral("listRowButton"),
+                                         QStringLiteral("Show or hide item details"));
+        row.expandToggle->setObjectName(QStringLiteral("actionItemExpandToggle"));
+        row.expandToggle->setCheckable(true);
+        row.expandToggle->setChecked(false);
+
+        row.label = new QLabel(labelText, header);
+        row.label->setObjectName(QStringLiteral("reorderableListRowLabel"));
+        row.label->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
+        row.label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        row.label->setWordWrap(false);
+        row.label->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+
+        row.moveUpButton = makeRowButton(Qt::UpArrow, QStringLiteral("listRowButton"),
+                                         QStringLiteral("Move up"));
+        row.moveDownButton = makeRowButton(Qt::DownArrow, QStringLiteral("listRowButton"),
+                                           QStringLiteral("Move down"));
+        row.removeButton = makeRowButton(Qt::NoArrow, QStringLiteral("listRowRemoveButton"),
+                                         QStringLiteral("Remove"));
+
+        headerLayout->addWidget(row.expandToggle, 0, Qt::AlignVCenter);
+        headerLayout->addWidget(row.label, 1, Qt::AlignVCenter);
+        headerLayout->addWidget(row.moveUpButton, 0, Qt::AlignVCenter);
+        headerLayout->addWidget(row.moveDownButton, 0, Qt::AlignVCenter);
+        headerLayout->addWidget(row.removeButton, 0, Qt::AlignVCenter);
+
+        const int headerHeight = std::max(48, header->sizeHint().height());
+        header->setFixedHeight(headerHeight);
+
+        row.detailHost = new QWidget(row.widget);
+        row.detailHost->setObjectName(QStringLiteral("actionItemDetailHost"));
+        row.detailHost->setAttribute(Qt::WA_StyledBackground, true);
+        row.detailHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
+        row.detailLayout = new QVBoxLayout(row.detailHost);
+        row.detailLayout->setContentsMargins(12, 6, 12, 8);
+        row.detailLayout->setSpacing(0);
+        row.detailLayout->setSizeConstraint(QLayout::SetMinimumSize);
+        row.detailHost->hide();
+
+        outer->addWidget(header, 0);
+        outer->addWidget(row.detailHost, 0);
+        outer->setSizeConstraint(QLayout::SetMinimumSize);
+        row.widget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
+        row.widget->setMinimumHeight(headerHeight);
+        return row;
+    }
+
     /// @brief Viewport overlay that draws the drop line above opaque row widgets.
     class DropIndicatorOverlay final : public QWidget
     {
@@ -616,12 +896,16 @@ namespace
             const bool collapsed = section->property(kSectionCollapsedProperty).toBool();
             if (collapsed)
             {
-                int headerHeight = section->maximumHeight();
-                if (headerHeight >= QWIDGETSIZE_MAX / 2)
+                int headerHeight = section->minimumHeight();
+                if (headerHeight <= 0)
+                {
+                    headerHeight = section->maximumHeight();
+                }
+                if (headerHeight <= 0 || headerHeight >= QWIDGETSIZE_MAX / 2)
                 {
                     headerHeight = section->sizeHint().height();
                 }
-                sizes[i] = std::max(0, headerHeight);
+                sizes[i] = std::max(1, headerHeight);
                 splitter->setStretchFactor(i, 0);
             }
             else
@@ -715,14 +999,19 @@ namespace
                 {
                     sectionHost->setMinimumHeight(expandedMinHeight);
                 }
+                else
+                {
+                    sectionHost->setMinimumHeight(0);
+                }
             }
             else
             {
-                sectionHost->setMinimumHeight(0);
-                // Drop any prior clamp so sizeHint reflects the header-only state.
+                // Lock to the header band so splitter drags cannot erase the section.
                 sectionHost->setMaximumHeight(QWIDGETSIZE_MAX);
                 sectionHost->adjustSize();
-                sectionHost->setMaximumHeight(sectionHost->sizeHint().height());
+                const int headerHeight = std::max(1, sectionHost->sizeHint().height());
+                sectionHost->setMinimumHeight(headerHeight);
+                sectionHost->setMaximumHeight(headerHeight);
             }
             sectionHost->updateGeometry();
 
@@ -1288,12 +1577,23 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     auto *itemsBody = new QWidget(itemsGroup);
     auto *itemsLayout = new QVBoxLayout(itemsBody);
     itemsLayout->setContentsMargins(0, 0, 0, 0);
-    m_actionItemList = new ReorderListWidget(itemsBody);
-    m_actionItemList->setObjectName("actionItemList");
-    m_actionItemList->setMinimumHeight(180);
-    m_actionItemList->setUniformItemSizes(false);
-    m_actionItemList->setToolTip(QStringLiteral("Drag rows to reorder action items."));
-    itemsLayout->addWidget(m_actionItemList, 1);
+    m_actionItemScroll = new QScrollArea(itemsBody);
+    m_actionItemScroll->setObjectName(QStringLiteral("actionItemList"));
+    m_actionItemScroll->setWidgetResizable(true);
+    m_actionItemScroll->setFrameShape(QFrame::NoFrame);
+    m_actionItemScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_actionItemScroll->setMinimumHeight(120);
+    m_actionItemScroll->setToolTip(
+        QStringLiteral("Expand a row to edit its details. Use the arrows to reorder."));
+    m_actionItemListHost = new QWidget(m_actionItemScroll);
+    m_actionItemListHost->setObjectName(QStringLiteral("actionItemListHost"));
+    m_actionItemListHost->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+    m_actionItemListLayout = new QVBoxLayout(m_actionItemListHost);
+    m_actionItemListLayout->setContentsMargins(0, 0, 0, 0);
+    m_actionItemListLayout->setSpacing(6);
+    m_actionItemListLayout->setAlignment(Qt::AlignTop);
+    m_actionItemScroll->setWidget(m_actionItemListHost);
+    itemsLayout->addWidget(m_actionItemScroll, 1);
 
     // Match Wheel Slots: Add on the left, type selector on the right.
     auto *itemButtons = new QHBoxLayout();
@@ -1327,19 +1627,23 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     itemsLayout->addLayout(itemButtons);
     itemsOuter->addWidget(itemsToggle);
     itemsOuter->addWidget(itemsBody);
-    bindCollapseToggle(itemsToggle, itemsBody, itemsGroup);
+    itemsGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+    bindCollapseToggle(itemsToggle, itemsBody, itemsGroup, 140);
     actionEditorSplit->addWidget(itemsGroup);
 
-    m_itemDetailStack = new QStackedWidget(m_actionEditor);
+    // Shared editors live in a holder until an expanded action-item row hosts them.
+    m_itemDetailHolder = new QWidget(m_actionEditor);
+    m_itemDetailHolder->hide();
+    auto *itemDetailHolderLayout = new QVBoxLayout(m_itemDetailHolder);
+    itemDetailHolderLayout->setContentsMargins(0, 0, 0, 0);
+    itemDetailHolderLayout->setSpacing(0);
+    m_itemDetailStack = new ShrinkingStackedWidget(m_itemDetailHolder);
     m_itemDetailStack->setObjectName("itemDetailStack");
-    // Floor only; the splitter's surplus height gives the section a roomy
-    // default, and the user can shrink it down to this when they want a
-    // longer item list.
-    m_itemDetailStack->setMinimumHeight(160);
+    itemDetailHolderLayout->addWidget(m_itemDetailStack);
     m_itemNonePage = new QWidget(m_itemDetailStack);
     auto *noneLayout = new QVBoxLayout(m_itemNonePage);
-    noneLayout->addWidget(new QLabel("Select an action item to edit its details.", m_itemNonePage));
-    noneLayout->addStretch();
+    noneLayout->setContentsMargins(0, 0, 0, 0);
+    noneLayout->addWidget(new QLabel("This item has no editable settings.", m_itemNonePage));
 
     m_itemLaunchAppPage = new QWidget(m_itemDetailStack);
     auto *launchForm = new QFormLayout(m_itemLaunchAppPage);
@@ -1366,8 +1670,8 @@ SettingsWindow::SettingsWindow(QWidget *parent)
 
     m_itemClosePage = new QWidget(m_itemDetailStack);
     auto *closeLayout = new QVBoxLayout(m_itemClosePage);
+    closeLayout->setContentsMargins(0, 0, 0, 0);
     closeLayout->addWidget(new QLabel("Close has no extra settings.", m_itemClosePage));
-    closeLayout->addStretch();
 
     m_itemMenuPage = new QWidget(m_itemDetailStack);
     auto *menuTargetForm = new QFormLayout(m_itemMenuPage);
@@ -1560,10 +1864,10 @@ SettingsWindow::SettingsWindow(QWidget *parent)
 
     m_itemKeyReleasePage = new QWidget(m_itemDetailStack);
     auto *keyReleaseLayout = new QVBoxLayout(m_itemKeyReleasePage);
+    keyReleaseLayout->setContentsMargins(0, 0, 0, 0);
     m_keyReleaseHelpLabel = new QLabel(m_itemKeyReleasePage);
     m_keyReleaseHelpLabel->setWordWrap(true);
     keyReleaseLayout->addWidget(m_keyReleaseHelpLabel);
-    keyReleaseLayout->addStretch();
 
     m_itemDetailStack->addWidget(m_itemNonePage);
     m_itemDetailStack->addWidget(m_itemLaunchAppPage);
@@ -1580,24 +1884,17 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     m_itemDetailStack->addWidget(m_itemSocketPage);
     m_itemDetailStack->addWidget(m_itemSearchPage);
     m_itemDetailStack->addWidget(m_itemKeyReleasePage);
-    auto *detailGroup = new QGroupBox(m_actionEditor);
-    auto *detailOuter = new QVBoxLayout(detailGroup);
-    detailOuter->setContentsMargins(8, 8, 8, 8);
-    detailOuter->setSpacing(6);
-    auto *detailToggle = makeCollapseToggle("Item Details", detailGroup);
-    detailOuter->addWidget(detailToggle);
-    detailOuter->addWidget(m_itemDetailStack);
-    bindCollapseToggle(detailToggle, m_itemDetailStack, detailGroup);
-    actionEditorSplit->addWidget(detailGroup);
+    if (auto *shrinking = dynamic_cast<ShrinkingStackedWidget *>(m_itemDetailStack))
+    {
+        shrinking->shrinkToCurrentPage();
+    }
     actionEditorSplit->setStretchFactor(0, 0);
     actionEditorSplit->setStretchFactor(1, 1);
-    actionEditorSplit->setStretchFactor(2, 1);
-    // Guarantee drag slack when expanded: keep the splitter taller than its
-    // sections' combined minimums so handles can move. Collapsed packing
-    // clears this minimum so headers can sit at the top.
+    // Keep the pane near its natural height so the outer settings window
+    // does not force a tall scrollable action editor.
     actionEditorSplit->setProperty(
         kExpandedMinHeightProperty,
-        actionEditorSplit->minimumSizeHint().height() + 240);
+        actionEditorSplit->minimumSizeHint().height());
     actionEditorSplit->setMinimumHeight(
         actionEditorSplit->property(kExpandedMinHeightProperty).toInt());
     auto *actionEditorHost = installTopPackHost(actionEditorSplit);
@@ -2053,28 +2350,8 @@ SettingsWindow::SettingsWindow(QWidget *parent)
                 }
                 m_actions[actionIndex].addItem(-1, std::move(item));
                 refreshActionEditor();
-                m_actionItemList->setCurrentRow(m_actions[actionIndex].itemCount() - 1); });
-    enableListDragReorder(static_cast<ReorderListWidget *>(m_actionItemList), [this](int from, int to)
-                          {
-                              if (m_isRefreshing)
-                              {
-                                  return;
-                              }
-                              const int actionIndex = currentActionIndex();
-                              if (actionIndex < 0)
-                              {
-                                  return;
-                              }
-                              m_actions[actionIndex].moveItem(from, to);
-                              refreshActionItemList();
-                              refreshActionSummary();
-                              m_actionItemList->setCurrentRow(to);
-                              refreshItemDetail();
-                          });
-    connect(m_actionItemList, &QListWidget::currentRowChanged, this, [this](int)
-            {
-                syncReorderableListRowSelection(m_actionItemList);
-                refreshItemDetail(); });
+                setCurrentActionItemIndex(m_actions[actionIndex].itemCount() - 1);
+            });
     connect(m_launchPresetCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int comboIndex)
             {
                 if (m_isRefreshing)
@@ -2549,6 +2826,18 @@ void SettingsWindow::updateCancelChannelVisibility(CancelLevel level)
 
 bool SettingsWindow::eventFilter(QObject *obj, QEvent *event)
 {
+    // Clicking an action-item header selects that row so its open dropdown
+    // receives the shared detail editor.
+    if (event->type() == QEvent::MouseButtonPress && obj != nullptr
+        && obj->property("actionItemIndex").isValid())
+    {
+        const int itemIndex = obj->property("actionItemIndex").toInt();
+        if (itemIndex >= 0 && itemIndex < actionItemRowCount())
+        {
+            setCurrentActionItemIndex(itemIndex);
+        }
+    }
+
     // Trigger recording uses WH_KEYBOARD_LL (see beginTriggerCapture). Keep a
     // Qt fallback for Escape / rare cases where the hook is unavailable.
     if (m_isRecordingKeystroke && event->type() == QEvent::KeyPress)
@@ -3181,6 +3470,7 @@ void SettingsWindow::refreshActionEditor()
     refreshActionItemList();
     refreshActionSummary();
     refreshItemDetail();
+    syncActionItemExpansion();
 }
 
 void SettingsWindow::refreshSlotList()
@@ -3277,29 +3567,308 @@ void SettingsWindow::refreshSlotList()
     syncReorderableListRowSelection(m_slotList);
 }
 
-void SettingsWindow::refreshActionItemList()
+void SettingsWindow::remapExpandedActionItems(int from, int to)
 {
-    const int actionIndex = currentActionIndex();
-    if (actionIndex < 0)
+    if (from == to)
     {
         return;
     }
 
-    QSignalBlocker blocker(m_actionItemList);
-    const int selected = currentActionItemIndex();
-    m_actionItemList->clear();
+    QSet<int> remapped;
+    if (to < 0)
+    {
+        // Removal at `from`.
+        for (int index : m_expandedActionItemIndices)
+        {
+            if (index == from)
+            {
+                continue;
+            }
+            remapped.insert(index > from ? index - 1 : index);
+        }
+    }
+    else
+    {
+        for (int index : m_expandedActionItemIndices)
+        {
+            if (index == from)
+            {
+                remapped.insert(to);
+            }
+            else if (from < to && index > from && index <= to)
+            {
+                remapped.insert(index - 1);
+            }
+            else if (to < from && index >= to && index < from)
+            {
+                remapped.insert(index + 1);
+            }
+            else
+            {
+                remapped.insert(index);
+            }
+        }
+    }
+    m_expandedActionItemIndices = remapped;
+}
+
+int SettingsWindow::actionItemRowCount() const
+{
+    if (m_actionItemListLayout == nullptr)
+    {
+        return 0;
+    }
+    return m_actionItemListLayout->count();
+}
+
+QWidget *SettingsWindow::actionItemRowWidget(int index) const
+{
+    if (m_actionItemListLayout == nullptr || index < 0 || index >= actionItemRowCount())
+    {
+        return nullptr;
+    }
+    QLayoutItem *item = m_actionItemListLayout->itemAt(index);
+    return item != nullptr ? item->widget() : nullptr;
+}
+
+void SettingsWindow::ensureActionItemRowVisible(int index)
+{
+    if (m_actionItemScroll == nullptr || actionItemRowWidget(index) == nullptr)
+    {
+        return;
+    }
+    // Wait for the expanded detail host to finish laying out first.
+    QTimer::singleShot(0, this, [this, index]()
+                       {
+                           QWidget *row = actionItemRowWidget(index);
+                           if (row == nullptr || m_actionItemScroll == nullptr)
+                           {
+                               return;
+                           }
+                           if (m_actionItemListHost != nullptr)
+                           {
+                               m_actionItemListHost->updateGeometry();
+                           }
+                           // Prefer keeping the detail editors in view without yanking
+                           // the header (and the whole list) back to the top.
+                           if (auto *detailHost =
+                                   row->findChild<QWidget *>(QStringLiteral("actionItemDetailHost"));
+                               detailHost != nullptr && detailHost->isVisible())
+                           {
+                               m_actionItemScroll->ensureWidgetVisible(detailHost, 12, 24);
+                           }
+                           else
+                           {
+                               m_actionItemScroll->ensureWidgetVisible(row, 12, 12);
+                           }
+                       });
+}
+
+void SettingsWindow::syncActionItemRowSelection()
+{
+    const int current = m_currentActionItemIndex;
+    for (int row = 0; row < actionItemRowCount(); ++row)
+    {
+        QWidget *rowWidget = actionItemRowWidget(row);
+        if (rowWidget == nullptr)
+        {
+            continue;
+        }
+        const bool selected = row == current;
+        if (rowWidget->property("selected").toBool() == selected)
+        {
+            continue;
+        }
+        rowWidget->setProperty("selected", selected);
+        rowWidget->style()->unpolish(rowWidget);
+        rowWidget->style()->polish(rowWidget);
+        rowWidget->update();
+    }
+}
+
+void SettingsWindow::setCurrentActionItemIndex(int index)
+{
+    if (index < 0 || index >= actionItemRowCount())
+    {
+        if (actionItemRowCount() <= 0)
+        {
+            m_currentActionItemIndex = -1;
+            syncActionItemRowSelection();
+            syncActionItemExpansion();
+        }
+        return;
+    }
+    if (m_currentActionItemIndex == index)
+    {
+        syncActionItemRowSelection();
+        syncActionItemExpansion();
+        return;
+    }
+    m_currentActionItemIndex = index;
+    syncActionItemRowSelection();
+    syncActionItemExpansion();
+}
+
+void SettingsWindow::syncActionItemExpansion(bool scrollToActive)
+{
+    if (m_actionItemListLayout == nullptr)
+    {
+        return;
+    }
+
+    // Brief layout changes can clamp scroll to 0 without restoring position.
+    const int savedScroll =
+        (m_actionItemScroll != nullptr && m_actionItemScroll->verticalScrollBar() != nullptr)
+            ? m_actionItemScroll->verticalScrollBar()->value()
+            : 0;
+
+    {
+        QSet<int> valid;
+        for (int index : m_expandedActionItemIndices)
+        {
+            if (index >= 0 && index < actionItemRowCount())
+            {
+                valid.insert(index);
+            }
+        }
+        m_expandedActionItemIndices = valid;
+    }
+
+    const int current = m_currentActionItemIndex;
+    int scrollRow = -1;
+    if (current >= 0 && m_expandedActionItemIndices.contains(current))
+    {
+        scrollRow = current;
+    }
+    else
+    {
+        for (int row = 0; row < actionItemRowCount(); ++row)
+        {
+            if (m_expandedActionItemIndices.contains(row))
+            {
+                scrollRow = row;
+                break;
+            }
+        }
+    }
+
+    for (int row = 0; row < actionItemRowCount(); ++row)
+    {
+        QWidget *rowWidget = actionItemRowWidget(row);
+        if (rowWidget == nullptr)
+        {
+            continue;
+        }
+
+        auto *expandToggle = rowWidget->findChild<QToolButton *>(QStringLiteral("actionItemExpandToggle"));
+        auto *detailHost = rowWidget->findChild<QWidget *>(QStringLiteral("actionItemDetailHost"));
+        const bool expanded = m_expandedActionItemIndices.contains(row);
+        if (expandToggle != nullptr)
+        {
+            const QSignalBlocker toggleBlocker(expandToggle);
+            expandToggle->setChecked(expanded);
+            expandToggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+        }
+
+        if (detailHost == nullptr)
+        {
+            continue;
+        }
+
+        if (expanded)
+        {
+            detailHost->show();
+        }
+        else
+        {
+            detailHost->hide();
+        }
+    }
+
+    if (m_actionItemListHost != nullptr)
+    {
+        m_actionItemListHost->updateGeometry();
+    }
+
+    if (scrollToActive && scrollRow >= 0)
+    {
+        ensureActionItemRowVisible(scrollRow);
+    }
+    else if (m_actionItemScroll != nullptr && m_actionItemScroll->verticalScrollBar() != nullptr)
+    {
+        QScrollBar *bar = m_actionItemScroll->verticalScrollBar();
+        bar->setValue(savedScroll);
+        QTimer::singleShot(0, this, [this, savedScroll]()
+                           {
+                               if (m_actionItemScroll == nullptr || m_actionItemScroll->verticalScrollBar() == nullptr)
+                               {
+                                   return;
+                               }
+                               m_actionItemScroll->verticalScrollBar()->setValue(savedScroll);
+                           });
+    }
+}
+
+void SettingsWindow::refreshActionItemList()
+{
+    const int actionIndex = currentActionIndex();
+    if (actionIndex < 0 || m_actionItemListLayout == nullptr)
+    {
+        return;
+    }
+
+    const int selected = m_currentActionItemIndex;
+
+    while (QLayoutItem *item = m_actionItemListLayout->takeAt(0))
+    {
+        if (QWidget *widget = item->widget())
+        {
+            widget->deleteLater();
+        }
+        delete item;
+    }
+
     const int count = m_actions[actionIndex].itemCount();
     for (int itemIndex = 0; itemIndex < count; ++itemIndex)
     {
         const ActionItem *item = m_actions[actionIndex].item(itemIndex);
-        auto *listItem = new QListWidgetItem(m_actionItemList);
-        listItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled);
-        ReorderableListRow row = makeReorderableListRow(m_actionItemList, describeActionItem(item));
+        ActionItemListRow row = makeActionItemListRow(m_actionItemListHost, describeActionItem(item));
         row.moveUpButton->setEnabled(itemIndex > 0);
         row.moveDownButton->setEnabled(itemIndex + 1 < count);
-        listItem->setSizeHint(QSize(row.widget->sizeHint().width(), row.widget->height()));
-        m_actionItemList->setItemWidget(listItem, row.widget);
+        if (auto *header = row.widget->findChild<QWidget *>(QStringLiteral("actionItemRowHeader")))
+        {
+            header->setProperty("actionItemIndex", itemIndex);
+            header->installEventFilter(this);
+        }
+        if (m_expandedActionItemIndices.contains(itemIndex))
+        {
+            const QSignalBlocker toggleBlocker(row.expandToggle);
+            row.expandToggle->setChecked(true);
+            row.expandToggle->setArrowType(Qt::DownArrow);
+        }
+        m_actionItemListLayout->addWidget(row.widget);
+        populateActionItemDetail(row.detailHost, itemIndex);
 
+        connect(row.expandToggle, &QToolButton::toggled, this, [this, itemIndex](bool expanded)
+                {
+                    if (m_isRefreshing)
+                    {
+                        return;
+                    }
+                    if (expanded)
+                    {
+                        m_expandedActionItemIndices.insert(itemIndex);
+                        if (m_currentActionItemIndex != itemIndex)
+                        {
+                            m_currentActionItemIndex = itemIndex;
+                            syncActionItemRowSelection();
+                        }
+                        syncActionItemExpansion(true);
+                        return;
+                    }
+                    m_expandedActionItemIndices.remove(itemIndex);
+                    syncActionItemExpansion(false);
+                });
         connect(row.moveUpButton, &QToolButton::clicked, this, [this, itemIndex]()
                 {
                     const int actionIndex = currentActionIndex();
@@ -3308,8 +3877,9 @@ void SettingsWindow::refreshActionItemList()
                         return;
                     }
                     m_actions[actionIndex].moveItem(itemIndex, itemIndex - 1);
+                    remapExpandedActionItems(itemIndex, itemIndex - 1);
+                    m_currentActionItemIndex = itemIndex - 1;
                     refreshActionEditor();
-                    m_actionItemList->setCurrentRow(itemIndex - 1);
                 });
         connect(row.moveDownButton, &QToolButton::clicked, this, [this, itemIndex, count]()
                 {
@@ -3319,8 +3889,9 @@ void SettingsWindow::refreshActionItemList()
                         return;
                     }
                     m_actions[actionIndex].moveItem(itemIndex, itemIndex + 1);
+                    remapExpandedActionItems(itemIndex, itemIndex + 1);
+                    m_currentActionItemIndex = itemIndex + 1;
                     refreshActionEditor();
-                    m_actionItemList->setCurrentRow(itemIndex + 1);
                 });
         connect(row.removeButton, &QToolButton::clicked, this, [this, itemIndex]()
                 {
@@ -3330,18 +3901,30 @@ void SettingsWindow::refreshActionItemList()
                         return;
                     }
                     m_actions[actionIndex].removeItem(itemIndex);
+                    remapExpandedActionItems(itemIndex, -1);
+                    const int newCount = m_actions[actionIndex].itemCount();
+                    if (m_currentActionItemIndex >= newCount)
+                    {
+                        m_currentActionItemIndex = newCount - 1;
+                    }
                     refreshActionEditor();
                 });
     }
-    if (selected >= 0 && selected < m_actionItemList->count())
+
+    if (selected >= 0 && selected < count)
     {
-        m_actionItemList->setCurrentRow(selected);
+        m_currentActionItemIndex = selected;
     }
-    else if (m_actionItemList->count() > 0)
+    else if (count > 0)
     {
-        m_actionItemList->setCurrentRow(0);
+        m_currentActionItemIndex = 0;
     }
-    syncReorderableListRowSelection(m_actionItemList);
+    else
+    {
+        m_currentActionItemIndex = -1;
+    }
+    syncActionItemRowSelection();
+    syncActionItemExpansion();
 }
 
 void SettingsWindow::refreshActionSummary()
@@ -3440,6 +4023,804 @@ void SettingsWindow::refreshMenuTargetCombo()
         }
     }
     m_isRefreshing = false;
+}
+
+void SettingsWindow::touchActionItemPresentation(int itemIndex)
+{
+    const int actionIndex = currentActionIndex();
+    if (actionIndex < 0)
+    {
+        return;
+    }
+
+    QWidget *row = actionItemRowWidget(itemIndex);
+    if (row == nullptr)
+    {
+        return;
+    }
+
+    auto *label = row->findChild<QLabel *>(QStringLiteral("reorderableListRowLabel"));
+    if (label == nullptr)
+    {
+        return;
+    }
+
+    label->setText(describeActionItem(m_actions[actionIndex].item(itemIndex)));
+    refreshActionSummary();
+}
+
+void SettingsWindow::populateActionItemDetail(QWidget *host, int itemIndex)
+{
+    auto *outerLayout = qobject_cast<QVBoxLayout *>(host->layout());
+    if (outerLayout == nullptr)
+    {
+        return;
+    }
+    clearLayoutWidgets(outerLayout);
+
+    const int actionIndex = currentActionIndex();
+    if (actionIndex < 0 || itemIndex < 0 || itemIndex >= m_actions[actionIndex].itemCount())
+    {
+        return;
+    }
+
+    ActionItem *item = m_actions[actionIndex].item(itemIndex);
+    if (item == nullptr)
+    {
+        return;
+    }
+
+    const auto touch = [this, itemIndex]()
+    { touchActionItemPresentation(itemIndex); };
+
+    auto *page = new QWidget(host);
+    outerLayout->addWidget(page);
+
+    if (auto *launch = dynamic_cast<AI_LaunchApp *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *presetCombo = new QComboBox(page);
+        for (const LaunchPresetOption &option : kLaunchPresetOptions)
+        {
+            presetCombo->addItem(option.label, option.id);
+        }
+        auto *customPathEdit = new QLineEdit(page);
+        auto *browseButton = new QPushButton(QStringLiteral("Browse..."), page);
+
+        const QString presetId = QString::fromStdString(launch->presetId);
+        int comboIndex = presetCombo->findData(presetId);
+        if (comboIndex < 0)
+        {
+            comboIndex = presetCombo->findData(QStringLiteral("custom"));
+        }
+        presetCombo->setCurrentIndex(comboIndex >= 0 ? comboIndex : 0);
+        customPathEdit->setText(QString::fromStdString(launch->customTarget));
+        const bool isCustom = launch->presetId == "custom";
+        customPathEdit->setEnabled(isCustom);
+        browseButton->setEnabled(isCustom);
+
+        form->addRow(QStringLiteral("App"), presetCombo);
+        form->addRow(QStringLiteral("Custom Path"), customPathEdit);
+        form->addRow(QString(), browseButton);
+
+        connect(presetCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [this, itemIndex, presetCombo, customPathEdit, browseButton, touch](int index)
+                {
+                    if (index < 0)
+                    {
+                        return;
+                    }
+                    auto *launchItem = dynamic_cast<AI_LaunchApp *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (launchItem == nullptr)
+                    {
+                        return;
+                    }
+                    launchItem->presetId = presetCombo->itemData(index).toString().toStdString();
+                    if (launchItem->presetId != "custom")
+                    {
+                        launchItem->customTarget =
+                            launchPresetTarget(launchItem->presetId).toStdString();
+                    }
+                    const bool custom = launchItem->presetId == "custom";
+                    customPathEdit->setEnabled(custom);
+                    browseButton->setEnabled(custom);
+                    touch();
+                });
+        connect(customPathEdit, &QLineEdit::textEdited, this,
+                [this, itemIndex, touch](const QString &text)
+                {
+                    auto *launchItem = dynamic_cast<AI_LaunchApp *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (launchItem != nullptr)
+                    {
+                        launchItem->customTarget = text.toStdString();
+                        touch();
+                    }
+                });
+        connect(browseButton, &QPushButton::clicked, this,
+                [this, itemIndex, presetCombo, customPathEdit, touch]()
+                {
+                    auto *launchItem = dynamic_cast<AI_LaunchApp *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (launchItem == nullptr)
+                    {
+                        return;
+                    }
+                    const QString selectedPath = QFileDialog::getOpenFileName(
+                        this,
+                        QStringLiteral("Choose App or Script"),
+                        QString::fromStdString(launchItem->customTarget),
+                        QStringLiteral("Apps and Scripts (*.exe *.bat *.cmd *.ps1 *.py *.lnk);;All Files (*.*)"));
+                    if (selectedPath.isEmpty())
+                    {
+                        return;
+                    }
+                    launchItem->presetId = "custom";
+                    launchItem->customTarget = selectedPath.toStdString();
+                    const QSignalBlocker presetBlocker(presetCombo);
+                    const int customIndex = presetCombo->findData(QStringLiteral("custom"));
+                    if (customIndex >= 0)
+                    {
+                        presetCombo->setCurrentIndex(customIndex);
+                    }
+                    customPathEdit->setText(selectedPath);
+                    touch();
+                });
+        return;
+    }
+
+    if (auto *script = dynamic_cast<AI_Script *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *pathEdit = new QLineEdit(page);
+        pathEdit->setText(QString::fromStdString(script->filepath));
+        auto *browseButton = new QPushButton(QStringLiteral("Browse..."), page);
+        form->addRow(QStringLiteral("Path"), pathEdit);
+        form->addRow(QString(), browseButton);
+
+        connect(pathEdit, &QLineEdit::textEdited, this,
+                [this, itemIndex, touch](const QString &text)
+                {
+                    auto *scriptItem = dynamic_cast<AI_Script *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (scriptItem != nullptr)
+                    {
+                        scriptItem->filepath = text.toStdString();
+                        touch();
+                    }
+                });
+        connect(browseButton, &QPushButton::clicked, this,
+                [this, itemIndex, pathEdit, touch]()
+                {
+                    auto *scriptItem = dynamic_cast<AI_Script *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (scriptItem == nullptr)
+                    {
+                        return;
+                    }
+                    const QString selectedPath = QFileDialog::getOpenFileName(
+                        this,
+                        QStringLiteral("Choose App or Script"),
+                        QString::fromStdString(scriptItem->filepath),
+                        QStringLiteral("Apps and Scripts (*.exe *.bat *.cmd *.ps1 *.py *.lnk);;All Files (*.*)"));
+                    if (selectedPath.isEmpty())
+                    {
+                        return;
+                    }
+                    scriptItem->filepath = selectedPath.toStdString();
+                    pathEdit->setText(selectedPath);
+                    touch();
+                });
+        return;
+    }
+
+    if (auto *delay = dynamic_cast<AI_Delay *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *delaySpin = new QSpinBox(page);
+        delaySpin->setRange(0, 86400000);
+        delaySpin->setValue(delay->durationMs);
+        form->addRow(QStringLiteral("Milliseconds"), delaySpin);
+        connect(delaySpin, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this, itemIndex, touch](int value)
+                {
+                    auto *delayItem = dynamic_cast<AI_Delay *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (delayItem != nullptr)
+                    {
+                        delayItem->durationMs = value;
+                        touch();
+                    }
+                });
+        return;
+    }
+
+    if (dynamic_cast<AI_Close *>(item) != nullptr)
+    {
+        auto *layout = new QVBoxLayout(page);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(new QLabel(QStringLiteral("Close has no extra settings."), page));
+        return;
+    }
+
+    if (auto *menuItem = dynamic_cast<AI_Menu *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *menuCombo = new QComboBox(page);
+        for (const Menu &menu : m_menus)
+        {
+            menuCombo->addItem(QString::fromStdString(menu.name()), QString::fromStdString(menu.id()));
+        }
+        const int menuIndex = menuCombo->findData(QString::fromStdString(menuItem->menuId));
+        if (menuIndex >= 0)
+        {
+            menuCombo->setCurrentIndex(menuIndex);
+        }
+        form->addRow(QStringLiteral("Target Menu"), menuCombo);
+        connect(menuCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [this, itemIndex, menuCombo, touch](int index)
+                {
+                    if (index < 0)
+                    {
+                        return;
+                    }
+                    auto *target = dynamic_cast<AI_Menu *>(m_actions[currentActionIndex()].item(itemIndex));
+                    if (target != nullptr)
+                    {
+                        target->menuId = menuCombo->itemData(index).toString().toStdString();
+                        touch();
+                    }
+                });
+        return;
+    }
+
+    if (auto *keystroke = dynamic_cast<AI_Keystroke *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *modifiers = new QWidget(page);
+        auto *modifiersLayout = new QHBoxLayout(modifiers);
+        modifiersLayout->setContentsMargins(0, 0, 0, 0);
+        modifiersLayout->setSpacing(8);
+        auto *ctrlCheck = new QCheckBox(QStringLiteral("Ctrl"), modifiers);
+        auto *altCheck = new QCheckBox(QStringLiteral("Alt"), modifiers);
+        auto *shiftCheck = new QCheckBox(QStringLiteral("Shift"), modifiers);
+        auto *winCheck = new QCheckBox(QStringLiteral("Win"), modifiers);
+        modifiersLayout->addWidget(ctrlCheck);
+        modifiersLayout->addWidget(altCheck);
+        modifiersLayout->addWidget(shiftCheck);
+        modifiersLayout->addWidget(winCheck);
+
+        auto *keyCombo = new QComboBox(page);
+        fillKeystrokeKeyCombo(keyCombo, [this](int vk) { return keyDisplayName(vk); });
+        auto *holdSpin = new QDoubleSpinBox(page);
+        holdSpin->setRange(0.0, 3600.0);
+        holdSpin->setDecimals(2);
+        holdSpin->setSingleStep(0.1);
+        holdSpin->setSuffix(QStringLiteral(" s"));
+        auto *proceedCheck = new QCheckBox(QStringLiteral("Continue immediately"), page);
+        proceedCheck->setToolTip(
+            QStringLiteral("Starts the next step right away instead of waiting for this key to be released."));
+
+        ctrlCheck->setChecked((keystroke->modifiers & 0x0002) != 0);
+        altCheck->setChecked((keystroke->modifiers & 0x0001) != 0);
+        shiftCheck->setChecked((keystroke->modifiers & 0x0004) != 0);
+        winCheck->setChecked((keystroke->modifiers & 0x0008) != 0);
+        const int keyIndex = keyCombo->findData(keystroke->keycode);
+        keyCombo->setCurrentIndex(keyIndex >= 0 ? keyIndex : 0);
+        holdSpin->setValue(keystroke->holdDurationSec);
+        proceedCheck->setChecked(keystroke->proceed);
+
+        form->addRow(QStringLiteral("Modifiers"), modifiers);
+        form->addRow(QStringLiteral("Main Key"), keyCombo);
+        form->addRow(QStringLiteral("Hold Time"), holdSpin);
+        form->addRow(QString(), proceedCheck);
+
+        auto applyKeystroke = [this, itemIndex, ctrlCheck, altCheck, shiftCheck, winCheck, keyCombo,
+                               holdSpin, proceedCheck, touch]()
+        {
+            auto *keyItem = dynamic_cast<AI_Keystroke *>(m_actions[currentActionIndex()].item(itemIndex));
+            if (keyItem == nullptr)
+            {
+                return;
+            }
+            keyItem->modifiers = modifierMask(
+                ctrlCheck->isChecked(), altCheck->isChecked(), shiftCheck->isChecked(),
+                winCheck->isChecked());
+            keyItem->keycode = keyCombo->currentData().toInt();
+            keyItem->holdDurationSec = static_cast<float>(holdSpin->value());
+            keyItem->proceed = proceedCheck->isChecked();
+            touch();
+        };
+        connect(ctrlCheck, &QCheckBox::toggled, this, [applyKeystroke](bool) { applyKeystroke(); });
+        connect(altCheck, &QCheckBox::toggled, this, [applyKeystroke](bool) { applyKeystroke(); });
+        connect(shiftCheck, &QCheckBox::toggled, this, [applyKeystroke](bool) { applyKeystroke(); });
+        connect(winCheck, &QCheckBox::toggled, this, [applyKeystroke](bool) { applyKeystroke(); });
+        connect(keyCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [applyKeystroke](int) { applyKeystroke(); });
+        connect(holdSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                [applyKeystroke](double) { applyKeystroke(); });
+        connect(proceedCheck, &QCheckBox::toggled, this, [applyKeystroke](bool) { applyKeystroke(); });
+        return;
+    }
+
+    if (auto *mouseMove = dynamic_cast<AI_MouseMove *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *xSpin = new QSpinBox(page);
+        auto *ySpin = new QSpinBox(page);
+        xSpin->setRange(-100000, 100000);
+        ySpin->setRange(-100000, 100000);
+        xSpin->setValue(mouseMove->x);
+        ySpin->setValue(mouseMove->y);
+        form->addRow(QStringLiteral("X"), xSpin);
+        form->addRow(QStringLiteral("Y"), ySpin);
+        connect(xSpin, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this, itemIndex, touch](int value)
+                {
+                    auto *moveItem = dynamic_cast<AI_MouseMove *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (moveItem != nullptr)
+                    {
+                        moveItem->x = value;
+                        touch();
+                    }
+                });
+        connect(ySpin, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this, itemIndex, touch](int value)
+                {
+                    auto *moveItem = dynamic_cast<AI_MouseMove *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (moveItem != nullptr)
+                    {
+                        moveItem->y = value;
+                        touch();
+                    }
+                });
+        return;
+    }
+
+    if (auto *mouseButton = dynamic_cast<AI_MouseButton *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *modifiers = new QWidget(page);
+        auto *modifiersLayout = new QHBoxLayout(modifiers);
+        modifiersLayout->setContentsMargins(0, 0, 0, 0);
+        modifiersLayout->setSpacing(8);
+        auto *ctrlCheck = new QCheckBox(QStringLiteral("Ctrl"), modifiers);
+        auto *altCheck = new QCheckBox(QStringLiteral("Alt"), modifiers);
+        auto *shiftCheck = new QCheckBox(QStringLiteral("Shift"), modifiers);
+        auto *winCheck = new QCheckBox(QStringLiteral("Win"), modifiers);
+        modifiersLayout->addWidget(ctrlCheck);
+        modifiersLayout->addWidget(altCheck);
+        modifiersLayout->addWidget(shiftCheck);
+        modifiersLayout->addWidget(winCheck);
+
+        auto *buttonCombo = new QComboBox(page);
+        buttonCombo->addItem(QStringLiteral("Left"), 0);
+        buttonCombo->addItem(QStringLiteral("Right"), 1);
+        buttonCombo->addItem(QStringLiteral("Middle"), 2);
+        auto *holdSpin = new QDoubleSpinBox(page);
+        holdSpin->setRange(0.0, 3600.0);
+        holdSpin->setDecimals(2);
+        holdSpin->setSingleStep(0.1);
+        holdSpin->setSuffix(QStringLiteral(" s"));
+        auto *proceedCheck = new QCheckBox(QStringLiteral("Continue immediately"), page);
+        proceedCheck->setToolTip(
+            QStringLiteral("Starts the next step right away instead of waiting for this click to finish."));
+
+        const int buttonIndex = buttonCombo->findData(mouseButton->button);
+        buttonCombo->setCurrentIndex(buttonIndex >= 0 ? buttonIndex : 0);
+        ctrlCheck->setChecked((mouseButton->modifiers & 0x0002) != 0);
+        altCheck->setChecked((mouseButton->modifiers & 0x0001) != 0);
+        shiftCheck->setChecked((mouseButton->modifiers & 0x0004) != 0);
+        winCheck->setChecked((mouseButton->modifiers & 0x0008) != 0);
+        holdSpin->setValue(mouseButton->holdDurationSec);
+        proceedCheck->setChecked(mouseButton->proceed);
+
+        form->addRow(QStringLiteral("Modifiers"), modifiers);
+        form->addRow(QStringLiteral("Button"), buttonCombo);
+        form->addRow(QStringLiteral("Hold Time"), holdSpin);
+        form->addRow(QString(), proceedCheck);
+
+        auto applyMouseButton = [this, itemIndex, buttonCombo, ctrlCheck, altCheck, shiftCheck,
+                                 winCheck, holdSpin, proceedCheck, touch]()
+        {
+            auto *btnItem = dynamic_cast<AI_MouseButton *>(
+                m_actions[currentActionIndex()].item(itemIndex));
+            if (btnItem == nullptr)
+            {
+                return;
+            }
+            btnItem->button = buttonCombo->currentData().toInt();
+            btnItem->modifiers = modifierMask(
+                ctrlCheck->isChecked(), altCheck->isChecked(), shiftCheck->isChecked(),
+                winCheck->isChecked());
+            btnItem->holdDurationSec = static_cast<float>(holdSpin->value());
+            btnItem->proceed = proceedCheck->isChecked();
+            touch();
+        };
+        connect(buttonCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [applyMouseButton](int) { applyMouseButton(); });
+        connect(ctrlCheck, &QCheckBox::toggled, this, [applyMouseButton](bool) { applyMouseButton(); });
+        connect(altCheck, &QCheckBox::toggled, this, [applyMouseButton](bool) { applyMouseButton(); });
+        connect(shiftCheck, &QCheckBox::toggled, this, [applyMouseButton](bool) { applyMouseButton(); });
+        connect(winCheck, &QCheckBox::toggled, this, [applyMouseButton](bool) { applyMouseButton(); });
+        connect(holdSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                [applyMouseButton](double) { applyMouseButton(); });
+        connect(proceedCheck, &QCheckBox::toggled, this, [applyMouseButton](bool) { applyMouseButton(); });
+        return;
+    }
+
+    if (auto *mouseScroll = dynamic_cast<AI_MouseScroll *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *modifiers = new QWidget(page);
+        auto *modifiersLayout = new QHBoxLayout(modifiers);
+        modifiersLayout->setContentsMargins(0, 0, 0, 0);
+        modifiersLayout->setSpacing(8);
+        auto *ctrlCheck = new QCheckBox(QStringLiteral("Ctrl"), modifiers);
+        auto *altCheck = new QCheckBox(QStringLiteral("Alt"), modifiers);
+        auto *shiftCheck = new QCheckBox(QStringLiteral("Shift"), modifiers);
+        auto *winCheck = new QCheckBox(QStringLiteral("Win"), modifiers);
+        modifiersLayout->addWidget(ctrlCheck);
+        modifiersLayout->addWidget(altCheck);
+        modifiersLayout->addWidget(shiftCheck);
+        modifiersLayout->addWidget(winCheck);
+
+        auto *dxSpin = new QSpinBox(page);
+        auto *dySpin = new QSpinBox(page);
+        dxSpin->setRange(-12000, 12000);
+        dySpin->setRange(-12000, 12000);
+        dxSpin->setSingleStep(120);
+        dySpin->setSingleStep(120);
+        auto *intervalSpin = new QDoubleSpinBox(page);
+        intervalSpin->setRange(0.001, 5.0);
+        intervalSpin->setDecimals(3);
+        intervalSpin->setSingleStep(0.001);
+        intervalSpin->setSuffix(QStringLiteral(" s"));
+        auto *holdSpin = new QDoubleSpinBox(page);
+        holdSpin->setRange(0.0, 3600.0);
+        holdSpin->setDecimals(2);
+        holdSpin->setSingleStep(0.1);
+        holdSpin->setSuffix(QStringLiteral(" s"));
+        auto *proceedCheck = new QCheckBox(QStringLiteral("Continue immediately"), page);
+        proceedCheck->setToolTip(
+            QStringLiteral("Starts the next step right away instead of waiting for this scroll to finish."));
+
+        dxSpin->setValue(mouseScroll->dx);
+        dySpin->setValue(mouseScroll->dy);
+        ctrlCheck->setChecked((mouseScroll->modifiers & 0x0002) != 0);
+        altCheck->setChecked((mouseScroll->modifiers & 0x0001) != 0);
+        shiftCheck->setChecked((mouseScroll->modifiers & 0x0004) != 0);
+        winCheck->setChecked((mouseScroll->modifiers & 0x0008) != 0);
+        intervalSpin->setValue(mouseScroll->intervalSec);
+        holdSpin->setValue(mouseScroll->holdDurationSec);
+        proceedCheck->setChecked(mouseScroll->proceed);
+
+        form->addRow(QStringLiteral("Modifiers"), modifiers);
+        form->addRow(QStringLiteral("Horizontal"), dxSpin);
+        form->addRow(QStringLiteral("Vertical"), dySpin);
+        form->addRow(QStringLiteral("Tick Interval"), intervalSpin);
+        form->addRow(QStringLiteral("Hold Time"), holdSpin);
+        form->addRow(QString(), proceedCheck);
+
+        auto applyScroll = [this, itemIndex, dxSpin, dySpin, ctrlCheck, altCheck, shiftCheck, winCheck,
+                            intervalSpin, holdSpin, proceedCheck, touch]()
+        {
+            auto *scrollItem = dynamic_cast<AI_MouseScroll *>(
+                m_actions[currentActionIndex()].item(itemIndex));
+            if (scrollItem == nullptr)
+            {
+                return;
+            }
+            scrollItem->dx = dxSpin->value();
+            scrollItem->dy = dySpin->value();
+            scrollItem->modifiers = modifierMask(
+                ctrlCheck->isChecked(), altCheck->isChecked(), shiftCheck->isChecked(),
+                winCheck->isChecked());
+            scrollItem->intervalSec = static_cast<float>(intervalSpin->value());
+            scrollItem->holdDurationSec = static_cast<float>(holdSpin->value());
+            scrollItem->proceed = proceedCheck->isChecked();
+            touch();
+        };
+        connect(dxSpin, qOverload<int>(&QSpinBox::valueChanged), this, [applyScroll](int) { applyScroll(); });
+        connect(dySpin, qOverload<int>(&QSpinBox::valueChanged), this, [applyScroll](int) { applyScroll(); });
+        connect(ctrlCheck, &QCheckBox::toggled, this, [applyScroll](bool) { applyScroll(); });
+        connect(altCheck, &QCheckBox::toggled, this, [applyScroll](bool) { applyScroll(); });
+        connect(shiftCheck, &QCheckBox::toggled, this, [applyScroll](bool) { applyScroll(); });
+        connect(winCheck, &QCheckBox::toggled, this, [applyScroll](bool) { applyScroll(); });
+        connect(intervalSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                [applyScroll](double) { applyScroll(); });
+        connect(holdSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                [applyScroll](double) { applyScroll(); });
+        connect(proceedCheck, &QCheckBox::toggled, this, [applyScroll](bool) { applyScroll(); });
+        return;
+    }
+
+    if (auto *cancel = dynamic_cast<AI_Cancel *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *levelCombo = new QComboBox(page);
+        levelCombo->addItem(QStringLiteral("Most Recent"), static_cast<int>(CancelLevel::MostRecent));
+        levelCombo->addItem(QStringLiteral("Channel"), static_cast<int>(CancelLevel::Channel));
+        levelCombo->addItem(QStringLiteral("All"), static_cast<int>(CancelLevel::All));
+        auto *channelSpin = new QSpinBox(page);
+        channelSpin->setRange(0, 1000000);
+        auto *helpLabel = new QLabel(page);
+        helpLabel->setWordWrap(true);
+
+        const int levelIndex = levelCombo->findData(static_cast<int>(cancel->level));
+        levelCombo->setCurrentIndex(levelIndex >= 0 ? levelIndex : 0);
+        channelSpin->setValue(static_cast<int>(cancel->channel));
+        helpLabel->setText(cancelHelpForLevel(cancel->level));
+        setCancelChannelRowVisible(form, channelSpin, cancel->level);
+
+        form->addRow(QStringLiteral("Level"), levelCombo);
+        form->addRow(QStringLiteral("Channel"), channelSpin);
+        form->addRow(helpLabel);
+
+        auto applyCancel = [this, itemIndex, levelCombo, channelSpin, helpLabel, form, touch]()
+        {
+            auto *cancelItem = dynamic_cast<AI_Cancel *>(m_actions[currentActionIndex()].item(itemIndex));
+            if (cancelItem == nullptr)
+            {
+                return;
+            }
+            cancelItem->level = static_cast<CancelLevel>(levelCombo->currentData().toInt());
+            cancelItem->channel = static_cast<uint32_t>(channelSpin->value());
+            setCancelChannelRowVisible(form, channelSpin, cancelItem->level);
+            helpLabel->setText(cancelHelpForLevel(cancelItem->level));
+            touch();
+        };
+        connect(levelCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [applyCancel](int) { applyCancel(); });
+        connect(channelSpin, qOverload<int>(&QSpinBox::valueChanged), this,
+                [applyCancel](int) { applyCancel(); });
+        return;
+    }
+
+    if (auto *recent = dynamic_cast<AI_NthRecent *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *nthSpin = new QSpinBox(page);
+        nthSpin->setRange(1, 1000);
+        nthSpin->setValue(std::max(1, recent->n));
+        auto *helpLabel = new QLabel(
+            QStringLiteral("Runs the Nth most recently launched action from the wheel (1 = most recent)."),
+            page);
+        helpLabel->setWordWrap(true);
+        form->addRow(QStringLiteral("N (1 = top)"), nthSpin);
+        form->addRow(helpLabel);
+        connect(nthSpin, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this, itemIndex, touch](int value)
+                {
+                    auto *recentItem = dynamic_cast<AI_NthRecent *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (recentItem != nullptr)
+                    {
+                        recentItem->n = value;
+                        touch();
+                    }
+                });
+        return;
+    }
+
+    if (auto *frequent = dynamic_cast<AI_NthFrequent *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *nthSpin = new QSpinBox(page);
+        nthSpin->setRange(1, 1000);
+        nthSpin->setValue(std::max(1, frequent->n));
+        auto *helpLabel = new QLabel(
+            QStringLiteral("Runs the Nth most frequently launched action from the wheel (1 = most used)."),
+            page);
+        helpLabel->setWordWrap(true);
+        auto *resetButton = new QPushButton(QStringLiteral("Reset all frequencies"), page);
+        resetButton->setToolTip(
+            QStringLiteral("Clears how often each action has been used. The recent-actions list is not cleared."));
+        form->addRow(QStringLiteral("N (1 = top)"), nthSpin);
+        form->addRow(helpLabel);
+        form->addRow(resetButton);
+        connect(nthSpin, qOverload<int>(&QSpinBox::valueChanged), this,
+                [this, itemIndex, touch](int value)
+                {
+                    auto *frequentItem = dynamic_cast<AI_NthFrequent *>(
+                        m_actions[currentActionIndex()].item(itemIndex));
+                    if (frequentItem != nullptr)
+                    {
+                        frequentItem->n = value;
+                        touch();
+                    }
+                });
+        connect(resetButton, &QPushButton::clicked, this, [this]()
+                {
+                    const auto answer = QMessageBox::question(
+                        this,
+                        QStringLiteral("Reset Frequencies"),
+                        QStringLiteral("Clear how often each action has been used? Most Frequent ranking "
+                                       "will start over. The recent-actions list is not affected."),
+                        QMessageBox::Yes | QMessageBox::No,
+                        QMessageBox::No);
+                    if (answer != QMessageBox::Yes)
+                    {
+                        return;
+                    }
+                    App::instance().resetActionFrequencies();
+                    QMessageBox::information(
+                        this, QStringLiteral("Frequencies Reset"),
+                        QStringLiteral("All action launch frequencies have been cleared."));
+                });
+        return;
+    }
+
+    if (auto *socket = dynamic_cast<AI_Socket *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *protocolCombo = new QComboBox(page);
+        protocolCombo->addItem(QStringLiteral("UDP"), static_cast<int>(Platform::SocketProtocol::Udp));
+        protocolCombo->addItem(QStringLiteral("TCP"), static_cast<int>(Platform::SocketProtocol::Tcp));
+        protocolCombo->addItem(QStringLiteral("HTTP"), static_cast<int>(Platform::SocketProtocol::Http));
+        protocolCombo->addItem(QStringLiteral("WebSocket"),
+                               static_cast<int>(Platform::SocketProtocol::WebSocket));
+        auto *destinationEdit = new QLineEdit(page);
+        destinationEdit->setPlaceholderText(QStringLiteral("host:port or URL"));
+        auto *messageEdit = new QLineEdit(page);
+        auto *httpMethodEdit = new QLineEdit(page);
+
+        const int protocolIndex = protocolCombo->findData(static_cast<int>(socket->protocol));
+        protocolCombo->setCurrentIndex(protocolIndex >= 0 ? protocolIndex : 0);
+        destinationEdit->setText(QString::fromStdString(socket->outputDst));
+        messageEdit->setText(QString::fromStdString(socket->socketMsg));
+        httpMethodEdit->setText(socket->httpMethod.empty() ? QStringLiteral("POST")
+                                                             : QString::fromStdString(socket->httpMethod));
+        httpMethodEdit->setEnabled(socket->protocol == Platform::SocketProtocol::Http);
+
+        form->addRow(QStringLiteral("Protocol"), protocolCombo);
+        form->addRow(QStringLiteral("Destination"), destinationEdit);
+        form->addRow(QStringLiteral("Message"), messageEdit);
+        form->addRow(QStringLiteral("HTTP Method"), httpMethodEdit);
+
+        auto applySocket = [this, itemIndex, protocolCombo, destinationEdit, messageEdit, httpMethodEdit,
+                            touch]()
+        {
+            auto *socketItem = dynamic_cast<AI_Socket *>(m_actions[currentActionIndex()].item(itemIndex));
+            if (socketItem == nullptr)
+            {
+                return;
+            }
+            socketItem->protocol =
+                static_cast<Platform::SocketProtocol>(protocolCombo->currentData().toInt());
+            socketItem->outputDst = destinationEdit->text().trimmed().toStdString();
+            socketItem->socketMsg = messageEdit->text().toStdString();
+            socketItem->httpMethod = httpMethodEdit->text().trimmed().toStdString();
+            if (socketItem->httpMethod.empty())
+            {
+                socketItem->httpMethod = "POST";
+            }
+            httpMethodEdit->setEnabled(socketItem->protocol == Platform::SocketProtocol::Http);
+            touch();
+        };
+        connect(protocolCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+                [applySocket](int) { applySocket(); });
+        connect(destinationEdit, &QLineEdit::textChanged, this, [applySocket](const QString &) { applySocket(); });
+        connect(messageEdit, &QLineEdit::textChanged, this, [applySocket](const QString &) { applySocket(); });
+        connect(httpMethodEdit, &QLineEdit::textChanged, this, [applySocket](const QString &) { applySocket(); });
+        return;
+    }
+
+    if (auto *search = dynamic_cast<AI_Search *>(item))
+    {
+        auto *form = new QFormLayout(page);
+        auto *actionsCheck = new QCheckBox(QStringLiteral("Search actions"), page);
+        auto *programsCheck = new QCheckBox(QStringLiteral("Search programs"), page);
+        auto *menusCheck = new QCheckBox(QStringLiteral("Search menus"), page);
+        auto *webCheck = new QCheckBox(QStringLiteral("Web search fallback"), page);
+        auto *webUrlEdit = new QLineEdit(page);
+        webUrlEdit->setPlaceholderText(QStringLiteral("https://www.google.com/search?q={query}"));
+        auto *searchHelpLabel = new QLabel(page);
+        searchHelpLabel->setWordWrap(true);
+        searchHelpLabel->setText(
+            QStringLiteral("Opens the search palette with these filters enabled (still toggleable "
+                           "in the palette). {query} in the URL is replaced with the search text."));
+
+        actionsCheck->setChecked(search->config.searchActions);
+        programsCheck->setChecked(search->config.searchPrograms);
+        menusCheck->setChecked(search->config.searchMenus);
+        webCheck->setChecked(search->config.webSearch);
+        webUrlEdit->setText(QString::fromStdString(search->config.webSearchUrl));
+        webUrlEdit->setEnabled(search->config.webSearch);
+
+        form->addRow(QStringLiteral("Filters"), actionsCheck);
+        form->addRow(QString(), programsCheck);
+        form->addRow(QString(), menusCheck);
+        form->addRow(QString(), webCheck);
+        form->addRow(QStringLiteral("Web Search URL"), webUrlEdit);
+        form->addRow(searchHelpLabel);
+
+        auto applySearch = [this, itemIndex, actionsCheck, programsCheck, menusCheck, webCheck, webUrlEdit,
+                              touch]()
+        {
+            auto *searchItem = dynamic_cast<AI_Search *>(m_actions[currentActionIndex()].item(itemIndex));
+            if (searchItem == nullptr)
+            {
+                return;
+            }
+            searchItem->config.searchActions = actionsCheck->isChecked();
+            searchItem->config.searchPrograms = programsCheck->isChecked();
+            searchItem->config.searchMenus = menusCheck->isChecked();
+            searchItem->config.webSearch = webCheck->isChecked();
+            std::string url = webUrlEdit->text().trimmed().toStdString();
+            if (url.empty())
+            {
+                url = "https://www.google.com/search?q={query}";
+            }
+            searchItem->config.webSearchUrl = url;
+            webUrlEdit->setEnabled(searchItem->config.webSearch);
+            touch();
+        };
+        connect(actionsCheck, &QCheckBox::toggled, this, [applySearch](bool) { applySearch(); });
+        connect(programsCheck, &QCheckBox::toggled, this, [applySearch](bool) { applySearch(); });
+        connect(menusCheck, &QCheckBox::toggled, this, [applySearch](bool) { applySearch(); });
+        connect(webCheck, &QCheckBox::toggled, this, [applySearch](bool) { applySearch(); });
+        connect(webUrlEdit, &QLineEdit::textChanged, this, [applySearch](const QString &) { applySearch(); });
+        return;
+    }
+
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto *helpLabel = new QLabel(page);
+    helpLabel->setWordWrap(true);
+
+    if (auto *release = dynamic_cast<AI_KeyRelease *>(item))
+    {
+        helpLabel->setText(
+            QStringLiteral("Internal key release (keycode %1, mods %2).\n"
+                           "Created automatically by Press Keystroke holds for cancel-flush / "
+                           "delayed release. Not added from the item picker.")
+                .arg(release->keycode)
+                .arg(release->modifiers));
+    }
+    else if (auto *mouseRelease = dynamic_cast<AI_MouseButtonRelease *>(item))
+    {
+        const char *name = "Left";
+        if (mouseRelease->button == 1)
+        {
+            name = "Right";
+        }
+        else if (mouseRelease->button == 2)
+        {
+            name = "Middle";
+        }
+        helpLabel->setText(
+            QStringLiteral("Internal mouse button release (%1, mods %2).\n"
+                           "Created automatically by Mouse Button holds for cancel-flush / "
+                           "delayed release. Not added from the item picker.")
+                .arg(QString::fromUtf8(name))
+                .arg(mouseRelease->modifiers));
+    }
+    else if (auto *mouseScrollRelease = dynamic_cast<AI_MouseScrollRelease *>(item))
+    {
+        helpLabel->setText(
+            QStringLiteral("Internal mouse scroll release (mods %1).\n"
+                           "Created automatically by Mouse Scroll holds for cancel-flush / "
+                           "delayed release. Not added from the item picker.")
+                .arg(mouseScrollRelease->modifiers));
+    }
+    else if (auto *mouseScrollTick = dynamic_cast<AI_MouseScrollTick *>(item))
+    {
+        helpLabel->setText(
+            QStringLiteral("Internal mouse scroll tick (dx %1, dy %2).\n"
+                           "Created automatically by Mouse Scroll holds. "
+                           "Not added from the item picker.")
+                .arg(mouseScrollTick->dx)
+                .arg(mouseScrollTick->dy));
+    }
+    else
+    {
+        helpLabel->setText(QStringLiteral("This item has no editable settings."));
+    }
+    layout->addWidget(helpLabel);
 }
 
 void SettingsWindow::refreshItemDetail()
@@ -4122,126 +5503,7 @@ void SettingsWindow::populateLaunchPresetCombo()
 
 void SettingsWindow::populateKeystrokeKeyCombo()
 {
-    if (m_keystrokeKeyCombo == nullptr)
-    {
-        return;
-    }
-
-    m_keystrokeKeyCombo->clear();
-    for (int key = 'A'; key <= 'Z'; ++key)
-    {
-        m_keystrokeKeyCombo->addItem(QString(QChar(key)), key);
-    }
-    for (int key = '0'; key <= '9'; ++key)
-    {
-        m_keystrokeKeyCombo->addItem(QString(QChar(key)), key);
-    }
-
-    // Editing / navigation
-    const std::vector<int> navKeys = {
-        0x0D, // Enter
-        0x09, // Tab
-        0x1B, // Esc
-        0x20, // Space
-        0x08, // Backspace
-        0x2E, // Delete
-        0x2D, // Insert
-        0x25, // Left
-        0x26, // Up
-        0x27, // Right
-        0x28, // Down
-        0x24, // Home
-        0x23, // End
-        0x21, // Page Up
-        0x22, // Page Down
-        0x14, // Caps Lock
-        0x90, // Num Lock
-        0x91, // Scroll Lock
-        0x2C, // Print Screen
-        0x13, // Pause
-        0x5D, // Menu (Apps)
-    };
-    for (int key : navKeys)
-    {
-        m_keystrokeKeyCombo->addItem(keyDisplayName(key), key);
-    }
-
-    // F1–F24
-    for (int key = 0x70; key <= 0x87; ++key)
-    {
-        m_keystrokeKeyCombo->addItem(keyDisplayName(key), key);
-    }
-
-    // OEM punctuation (US layout). Use Shift modifier for the shifted glyph
-    // (e.g. Shift + "- / _" for underscore, Shift + "= / +" for plus).
-    const std::vector<int> symbolKeys = {
-        0xBD, // - / _
-        0xBB, // = / +
-        0xBA, // ; / :
-        0xDE, // ' / "
-        0xBC, // , / <
-        0xBE, // . / >
-        0xBF, // / / ?
-        0xC0, // ` / ~
-        0xDB, // [ / {
-        0xDD, // ] / }
-        0xDC, // \ / |
-    };
-    for (int key : symbolKeys)
-    {
-        m_keystrokeKeyCombo->addItem(keyDisplayName(key), key);
-    }
-
-    // Numpad 0–9 and operators
-    for (int key = 0x60; key <= 0x69; ++key)
-    {
-        m_keystrokeKeyCombo->addItem(keyDisplayName(key), key);
-    }
-    const std::vector<int> numpadOps = {
-        0x6A, // *
-        0x6B, // +
-        0x6D, // -
-        0x6E, // .
-        0x6F, // /
-    };
-    for (int key : numpadOps)
-    {
-        m_keystrokeKeyCombo->addItem(keyDisplayName(key), key);
-    }
-
-    // Windows media keys. Sent without modifiers.
-    const std::vector<int> mediaKeys = {
-        0xB3, // Play/Pause
-        0xB0, // Next Track
-        0xB1, // Previous Track
-        0xB2, // Stop
-        0xAF, // Volume Up
-        0xAE, // Volume Down
-        0xAD, // Mute
-        0xB5, // Media Select
-    };
-    for (int key : mediaKeys)
-    {
-        m_keystrokeKeyCombo->addItem(QString("Media: %1").arg(keyDisplayName(key)), key);
-    }
-
-    // Browser / launch keys (same SendInput path as media).
-    const std::vector<int> browserKeys = {
-        0xA6, // Browser Back
-        0xA7, // Browser Forward
-        0xA8, // Browser Refresh
-        0xA9, // Browser Stop
-        0xAA, // Browser Search
-        0xAB, // Browser Favorites
-        0xAC, // Browser Home
-        0xB4, // Launch Mail
-        0xB6, // Launch App 1
-        0xB7, // Launch App 2
-    };
-    for (int key : browserKeys)
-    {
-        m_keystrokeKeyCombo->addItem(keyDisplayName(key), key);
-    }
+    fillKeystrokeKeyCombo(m_keystrokeKeyCombo, [this](int vk) { return keyDisplayName(vk); });
 }
 
 void SettingsWindow::setSelectedMenu(int index)
@@ -4268,6 +5530,11 @@ void SettingsWindow::setSelectedAction(int index)
         return;
     }
 
+    if (m_selectionKind != SelectionKind::Action || m_actionList->currentRow() != index)
+    {
+        m_expandedActionItemIndices.clear();
+    }
+
     m_selectionKind = SelectionKind::Action;
     {
         QSignalBlocker blocker(m_menuList);
@@ -4290,7 +5557,7 @@ int SettingsWindow::currentActionIndex() const
 
 int SettingsWindow::currentActionItemIndex() const
 {
-    return m_actionItemList->currentRow();
+    return m_currentActionItemIndex;
 }
 
 void SettingsWindow::deleteActionReferences(const std::string &actionId)

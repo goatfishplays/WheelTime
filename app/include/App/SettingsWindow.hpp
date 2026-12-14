@@ -14,8 +14,11 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QSet>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QVBoxLayout>
 #include <QWidget>
 
 #include <vector>
@@ -90,6 +93,20 @@ private:
     void refreshSlotActionCombo();
     void refreshMenuTargetCombo();
     void refreshItemDetail();
+    /// @brief Builds an independent detail editor into @p host for one action item.
+    void populateActionItemDetail(QWidget *host, int itemIndex);
+    /// @brief Updates the row label and sequence summary after an item edit.
+    void touchActionItemPresentation(int itemIndex);
+    /// @brief Shows/hides open action-item detail hosts.
+    /// When @p scrollToActive is true, scrolls the active expanded row into view.
+    void syncActionItemExpansion(bool scrollToActive = false);
+    /// @brief Remaps expanded-row indices after a move or removal.
+    void remapExpandedActionItems(int from, int to);
+    void setCurrentActionItemIndex(int index);
+    void syncActionItemRowSelection();
+    void ensureActionItemRowVisible(int index);
+    [[nodiscard]] int actionItemRowCount() const;
+    [[nodiscard]] QWidget *actionItemRowWidget(int index) const;
     void updateKeystrokeButtonText();
     void updateCancelChannelVisibility(CancelLevel level);
     /// @brief Applies a chord from LL capture or Qt recording; (0,0) cancels.
@@ -180,9 +197,18 @@ private:
     QLabel *m_actionIconPreview{nullptr};
     QSpinBox *m_actionChannelSpin{nullptr};
     QLabel *m_actionChannelHelpLabel{nullptr};
-    QListWidget *m_actionItemList{nullptr};
+    /// @brief Scrollable column of expandable action-item rows (not a QListWidget;
+    /// item-widgets there clipped reparented detail editors).
+    QScrollArea *m_actionItemScroll{nullptr};
+    QWidget *m_actionItemListHost{nullptr};
+    QVBoxLayout *m_actionItemListLayout{nullptr};
+    int m_currentActionItemIndex{-1};
     QComboBox *m_newItemTypeCombo{nullptr};
+    /// @brief Owns m_itemDetailStack when no action-item row is expanded.
+    QWidget *m_itemDetailHolder{nullptr};
     QStackedWidget *m_itemDetailStack{nullptr};
+    /// @brief Action-item rows whose dropdowns are open (survives list rebuilds).
+    QSet<int> m_expandedActionItemIndices;
     QWidget *m_itemNonePage{nullptr};
     QWidget *m_itemLaunchAppPage{nullptr};
     QWidget *m_itemScriptPage{nullptr};
