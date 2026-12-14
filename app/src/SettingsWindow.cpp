@@ -3,7 +3,11 @@
 #include "App/ActionItems.hpp"
 #include "App/Theme.hpp"
 
+#include <QAbstractItemModel>
+#include <QCursor>
 #include <QDir>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -14,6 +18,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QMetaObject>
+#include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -26,6 +31,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <functional>
 
 using namespace Application;
 
@@ -329,6 +335,219 @@ namespace
         const int rowHeight = std::max(48, row.widget->sizeHint().height());
         row.widget->setFixedHeight(rowHeight);
         return row;
+    }
+
+    /// @brief Viewport overlay that draws the drop line above opaque row widgets.
+    class DropIndicatorOverlay final : public QWidget
+    {
+    public:
+        explicit DropIndicatorOverlay(QWidget *parent)
+            : QWidget(parent)
+        {
+            setAttribute(Qt::WA_TransparentForMouseEvents);
+            setAttribute(Qt::WA_NoSystemBackground);
+            setAttribute(Qt::WA_TranslucentBackground);
+            hide();
+        }
+
+        void setIndicatorY(int y)
+        {
+            if (m_y == y)
+            {
+                return;
+            }
+            m_y = y;
+            update();
+        }
+
+        void clearIndicator()
+        {
+            setIndicatorY(-1);
+            hide();
+        }
+
+    protected:
+        void paintEvent(QPaintEvent *) override
+        {
+            if (m_y < 0)
+            {
+                return;
+            }
+
+            QPainter painter(this);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+
+            const QColor lineColor(14, 99, 156); // matches settings accent (#0e639c)
+            const int left = 10;
+            const int right = std::max(left + 8, width() - 10);
+            const int y = m_y;
+
+            painter.setPen(QPen(lineColor, 3, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(left + 6, y, right - 6, y);
+
+            painter.setBrush(lineColor);
+            painter.setPen(Qt::NoPen);
+            painter.drawEllipse(QPointF(left + 3, y), 5.0, 5.0);
+            painter.drawEllipse(QPointF(right - 3, y), 5.0, 5.0);
+        }
+
+    private:
+        int m_y{-1};
+    };
+
+    /// @brief QListWidget with InternalMove reorder and a visible drop indicator overlay.
+    class ReorderListWidget final : public QListWidget
+    {
+    public:
+        explicit ReorderListWidget(QWidget *parent = nullptr)
+            : QListWidget(parent)
+        {
+            setDragEnabled(true);
+            setAcceptDrops(true);
+            setDropIndicatorShown(false); // built-in line sits under row widgets
+            setDefaultDropAction(Qt::MoveAction);
+            setDragDropMode(QAbstractItemView::InternalMove);
+            setSelectionMode(QAbstractItemView::SingleSelection);
+
+            m_overlay = new DropIndicatorOverlay(viewport());
+            m_overlay->setGeometry(viewport()->rect());
+        }
+
+        void setReorderHandler(std::function<void(int, int)> handler)
+        {
+            m_onMoved = std::move(handler);
+            if (m_rowsMovedConnected || m_onMoved == nullptr)
+            {
+                return;
+            }
+            m_rowsMovedConnected = true;
+            connect(model(), &QAbstractItemModel::rowsMoved, this,
+                    [this](const QModelIndex &sourceParent, int sourceStart, int sourceEnd,
+                           const QModelIndex &destinationParent, int destinationRow)
+                    {
+                        if (m_onMoved == nullptr || sourceParent.isValid() || destinationParent.isValid()
+                            || sourceStart != sourceEnd)
+                        {
+                            return;
+                        }
+
+                        int from = sourceStart;
+                        int to = destinationRow;
+                        if (to > from)
+                        {
+                            --to;
+                        }
+                        if (from < 0 || to < 0 || from == to)
+                        {
+                            return;
+                        }
+                        m_onMoved(from, to);
+                    });
+        }
+
+    protected:
+        void resizeEvent(QResizeEvent *event) override
+        {
+            QListWidget::resizeEvent(event);
+            syncOverlayGeometry();
+        }
+
+        void scrollContentsBy(int dx, int dy) override
+        {
+            QListWidget::scrollContentsBy(dx, dy);
+            if (m_overlay != nullptr && m_overlay->isVisible() && viewport() != nullptr)
+            {
+                // Force a fresh indicator against the scrolled item rects.
+                updateDropIndicator(viewport()->mapFromGlobal(QCursor::pos()));
+            }
+        }
+
+        void dragEnterEvent(QDragEnterEvent *event) override
+        {
+            QListWidget::dragEnterEvent(event);
+            syncOverlayGeometry();
+            m_overlay->show();
+            m_overlay->raise();
+            updateDropIndicator(event->position().toPoint());
+        }
+
+        void dragMoveEvent(QDragMoveEvent *event) override
+        {
+            QListWidget::dragMoveEvent(event);
+            updateDropIndicator(event->position().toPoint());
+        }
+
+        void dragLeaveEvent(QDragLeaveEvent *event) override
+        {
+            QListWidget::dragLeaveEvent(event);
+            m_overlay->clearIndicator();
+        }
+
+        void dropEvent(QDropEvent *event) override
+        {
+            QListWidget::dropEvent(event);
+            m_overlay->clearIndicator();
+        }
+
+    private:
+        void syncOverlayGeometry()
+        {
+            if (m_overlay == nullptr || viewport() == nullptr)
+            {
+                return;
+            }
+            m_overlay->setGeometry(viewport()->rect());
+            m_overlay->raise();
+        }
+
+        void updateDropIndicator(const QPoint &viewportPos)
+        {
+            syncOverlayGeometry();
+            m_overlay->show();
+            m_overlay->raise();
+
+            int indicatorY = -1;
+            if (count() <= 0)
+            {
+                indicatorY = 8;
+            }
+            else
+            {
+                QListWidgetItem *hovered = itemAt(viewportPos);
+                if (hovered == nullptr)
+                {
+                    QListWidgetItem *first = item(0);
+                    QListWidgetItem *last = item(count() - 1);
+                    const QRect firstRect = visualItemRect(first);
+                    const QRect lastRect = visualItemRect(last);
+                    indicatorY = viewportPos.y() < firstRect.center().y()
+                                     ? firstRect.top()
+                                     : lastRect.bottom();
+                }
+                else
+                {
+                    const QRect rect = visualItemRect(hovered);
+                    indicatorY = viewportPos.y() < rect.center().y() ? rect.top() : rect.bottom();
+                }
+            }
+
+            // Keep the line inside the viewport so end caps stay visible.
+            indicatorY = std::clamp(indicatorY, 4, std::max(4, viewport()->height() - 4));
+            m_overlay->setIndicatorY(indicatorY);
+        }
+
+        DropIndicatorOverlay *m_overlay{nullptr};
+        std::function<void(int, int)> m_onMoved;
+        bool m_rowsMovedConnected{false};
+    };
+
+    void enableListDragReorder(ReorderListWidget *list, const std::function<void(int, int)> &onMoved)
+    {
+        if (list == nullptr)
+        {
+            return;
+        }
+        list->setReorderHandler(onMoved);
     }
 
     QToolButton *makeCollapseToggle(const QString &title, QWidget *parent, bool startExpanded = true)
@@ -954,10 +1173,11 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     auto *slotsBody = new QWidget(slotsGroup);
     auto *slotsLayout = new QVBoxLayout(slotsBody);
     slotsLayout->setContentsMargins(0, 0, 0, 0);
-    m_slotList = new QListWidget(slotsBody);
+    m_slotList = new ReorderListWidget(slotsBody);
     m_slotList->setObjectName("slotList");
     m_slotList->setMinimumHeight(180);
     m_slotList->setUniformItemSizes(false);
+    m_slotList->setToolTip(QStringLiteral("Drag rows to reorder slots."));
     slotsLayout->addWidget(m_slotList, 1);
 
     // Match Action Items: Add on the left, selector on the right.
@@ -1045,10 +1265,11 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     auto *itemsBody = new QWidget(itemsGroup);
     auto *itemsLayout = new QVBoxLayout(itemsBody);
     itemsLayout->setContentsMargins(0, 0, 0, 0);
-    m_actionItemList = new QListWidget(itemsBody);
+    m_actionItemList = new ReorderListWidget(itemsBody);
     m_actionItemList->setObjectName("actionItemList");
     m_actionItemList->setMinimumHeight(180);
     m_actionItemList->setUniformItemSizes(false);
+    m_actionItemList->setToolTip(QStringLiteral("Drag rows to reorder action items."));
     itemsLayout->addWidget(m_actionItemList, 1);
 
     // Match Wheel Slots: Add on the left, type selector on the right.
@@ -1649,6 +1870,21 @@ SettingsWindow::SettingsWindow(QWidget *parent)
                 refreshMenuEditor();
                 m_slotList->setCurrentRow(m_slotList->count() - 1);
             });
+    enableListDragReorder(static_cast<ReorderListWidget *>(m_slotList), [this](int from, int to)
+                          {
+                              if (m_isRefreshing)
+                              {
+                                  return;
+                              }
+                              const int menuIndex = currentMenuIndex();
+                              if (menuIndex < 0)
+                              {
+                                  return;
+                              }
+                              m_menus[menuIndex].moveActionId(from, to);
+                              refreshSlotList();
+                              m_slotList->setCurrentRow(to);
+                          });
     connect(m_slotList, &QListWidget::currentRowChanged, this, [this](int)
             {
                 syncReorderableListRowSelection(m_slotList);
@@ -1795,6 +2031,23 @@ SettingsWindow::SettingsWindow(QWidget *parent)
                 m_actions[actionIndex].addItem(-1, std::move(item));
                 refreshActionEditor();
                 m_actionItemList->setCurrentRow(m_actions[actionIndex].itemCount() - 1); });
+    enableListDragReorder(static_cast<ReorderListWidget *>(m_actionItemList), [this](int from, int to)
+                          {
+                              if (m_isRefreshing)
+                              {
+                                  return;
+                              }
+                              const int actionIndex = currentActionIndex();
+                              if (actionIndex < 0)
+                              {
+                                  return;
+                              }
+                              m_actions[actionIndex].moveItem(from, to);
+                              refreshActionItemList();
+                              refreshActionSummary();
+                              m_actionItemList->setCurrentRow(to);
+                              refreshItemDetail();
+                          });
     connect(m_actionItemList, &QListWidget::currentRowChanged, this, [this](int)
             {
                 syncReorderableListRowSelection(m_actionItemList);
@@ -2934,6 +3187,7 @@ void SettingsWindow::refreshSlotList()
         }
 
         auto *listItem = new QListWidgetItem(m_slotList);
+        listItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled);
         ReorderableListRow row = makeReorderableListRow(m_slotList, label);
         row.moveUpButton->setEnabled(slotIndex > 0);
         row.moveDownButton->setEnabled(slotIndex + 1 < count);
@@ -3000,6 +3254,7 @@ void SettingsWindow::refreshActionItemList()
     {
         const ActionItem *item = m_actions[actionIndex].item(itemIndex);
         auto *listItem = new QListWidgetItem(m_actionItemList);
+        listItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled);
         ReorderableListRow row = makeReorderableListRow(m_actionItemList, describeActionItem(item));
         row.moveUpButton->setEnabled(itemIndex > 0);
         row.moveDownButton->setEnabled(itemIndex + 1 < count);

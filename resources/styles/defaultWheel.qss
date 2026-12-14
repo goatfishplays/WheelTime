@@ -222,7 +222,7 @@ QListWidget#actionItemList::item {
     background: transparent;
     border: none;
     padding: 0;
-    margin: 3px 0;
+    margin: 6px 0;
 }
 
 QListWidget#slotList::item:hover,
