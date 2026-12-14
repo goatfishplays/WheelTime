@@ -91,8 +91,6 @@ private:
     void refreshActionSummary();
     void refreshActionIconPreview();
     void refreshSlotActionCombo();
-    void refreshMenuTargetCombo();
-    void refreshItemDetail();
     /// @brief Builds an independent detail editor into @p host for one action item.
     void populateActionItemDetail(QWidget *host, int itemIndex);
     /// @brief Updates the row label and sequence summary after an item edit.
@@ -107,16 +105,15 @@ private:
     void ensureActionItemRowVisible(int index);
     [[nodiscard]] int actionItemRowCount() const;
     [[nodiscard]] QWidget *actionItemRowWidget(int index) const;
+    /// @brief Safe lookup for the working-copy item under the selected action.
+    [[nodiscard]] ActionItem *actionItemAt(int itemIndex);
     void updateKeystrokeButtonText();
-    void updateCancelChannelVisibility(CancelLevel level);
     /// @brief Applies a chord from LL capture or Qt recording; (0,0) cancels.
     void finishTriggerRecording(int newMod, int newVk);
     QString describeActionItem(const ActionItem *item) const;
     QString launchPresetDisplayName(const std::string &presetId) const;
     QString launchPresetTarget(const std::string &presetId) const;
     QString keyDisplayName(int vk) const;
-    void populateLaunchPresetCombo();
-    void populateKeystrokeKeyCombo();
     void setSelectedMenu(int index);
     void setSelectedAction(int index);
     int currentMenuIndex() const;
@@ -197,83 +194,14 @@ private:
     QLabel *m_actionIconPreview{nullptr};
     QSpinBox *m_actionChannelSpin{nullptr};
     QLabel *m_actionChannelHelpLabel{nullptr};
-    /// @brief Scrollable column of expandable action-item rows (not a QListWidget;
-    /// item-widgets there clipped reparented detail editors).
+    /// @brief Scrollable column of expandable action-item rows with inline editors.
     QScrollArea *m_actionItemScroll{nullptr};
     QWidget *m_actionItemListHost{nullptr};
     QVBoxLayout *m_actionItemListLayout{nullptr};
     int m_currentActionItemIndex{-1};
-    QComboBox *m_newItemTypeCombo{nullptr};
-    /// @brief Owns m_itemDetailStack when no action-item row is expanded.
-    QWidget *m_itemDetailHolder{nullptr};
-    QStackedWidget *m_itemDetailStack{nullptr};
-    /// @brief Action-item rows whose dropdowns are open (survives list rebuilds).
+    /// @brief Item indices whose detail hosts are currently expanded.
     QSet<int> m_expandedActionItemIndices;
-    QWidget *m_itemNonePage{nullptr};
-    QWidget *m_itemLaunchAppPage{nullptr};
-    QWidget *m_itemScriptPage{nullptr};
-    QWidget *m_itemDelayPage{nullptr};
-    QWidget *m_itemClosePage{nullptr};
-    QWidget *m_itemMenuPage{nullptr};
-    QWidget *m_itemKeystrokePage{nullptr};
-    QWidget *m_itemMouseMovePage{nullptr};
-    QWidget *m_itemMouseButtonPage{nullptr};
-    QWidget *m_itemMouseScrollPage{nullptr};
-    QWidget *m_itemCancelPage{nullptr};
-    QWidget *m_itemNthPage{nullptr};
-    QWidget *m_itemSocketPage{nullptr};
-    QWidget *m_itemSearchPage{nullptr};
-    QWidget *m_itemKeyReleasePage{nullptr};
-    QLabel *m_keyReleaseHelpLabel{nullptr};
-    QComboBox *m_launchPresetCombo{nullptr};
-    QLineEdit *m_launchCustomPathEdit{nullptr};
-    QPushButton *m_browseLaunchAppButton{nullptr};
-    QLineEdit *m_scriptPathEdit{nullptr};
-    QPushButton *m_browseScriptButton{nullptr};
-    QSpinBox *m_delaySpin{nullptr};
-    QComboBox *m_menuTargetCombo{nullptr};
-    QCheckBox *m_keystrokeCtrlCheck{nullptr};
-    QCheckBox *m_keystrokeAltCheck{nullptr};
-    QCheckBox *m_keystrokeShiftCheck{nullptr};
-    QCheckBox *m_keystrokeWinCheck{nullptr};
-    QComboBox *m_keystrokeKeyCombo{nullptr};
-    QDoubleSpinBox *m_keystrokeHoldSpin{nullptr};
-    QCheckBox *m_keystrokeProceedCheck{nullptr};
-    QSpinBox *m_mouseMoveXSpin{nullptr};
-    QSpinBox *m_mouseMoveYSpin{nullptr};
-    QComboBox *m_mouseButtonCombo{nullptr};
-    QCheckBox *m_mouseButtonCtrlCheck{nullptr};
-    QCheckBox *m_mouseButtonAltCheck{nullptr};
-    QCheckBox *m_mouseButtonShiftCheck{nullptr};
-    QCheckBox *m_mouseButtonWinCheck{nullptr};
-    QDoubleSpinBox *m_mouseButtonHoldSpin{nullptr};
-    QCheckBox *m_mouseButtonProceedCheck{nullptr};
-    QSpinBox *m_mouseScrollDxSpin{nullptr};
-    QSpinBox *m_mouseScrollDySpin{nullptr};
-    QCheckBox *m_mouseScrollCtrlCheck{nullptr};
-    QCheckBox *m_mouseScrollAltCheck{nullptr};
-    QCheckBox *m_mouseScrollShiftCheck{nullptr};
-    QCheckBox *m_mouseScrollWinCheck{nullptr};
-    QDoubleSpinBox *m_mouseScrollIntervalSpin{nullptr};
-    QDoubleSpinBox *m_mouseScrollHoldSpin{nullptr};
-    QCheckBox *m_mouseScrollProceedCheck{nullptr};
-    QComboBox *m_cancelLevelCombo{nullptr};
-    QSpinBox *m_cancelChannelSpin{nullptr};
-    QLabel *m_cancelHelpLabel{nullptr};
-    QSpinBox *m_nthSpin{nullptr};
-    QLabel *m_nthHelpLabel{nullptr};
-    QPushButton *m_resetFrequenciesButton{nullptr};
-    QComboBox *m_socketProtocolCombo{nullptr};
-    QLineEdit *m_socketDestinationEdit{nullptr};
-    QLineEdit *m_socketMessageEdit{nullptr};
-    QLineEdit *m_socketHttpMethodEdit{nullptr};
-    QLabel *m_socketHelpLabel{nullptr};
-    QCheckBox *m_searchActionsCheck{nullptr};
-    QCheckBox *m_searchProgramsCheck{nullptr};
-    QCheckBox *m_searchMenusCheck{nullptr};
-    QCheckBox *m_searchWebCheck{nullptr};
-    QLineEdit *m_searchWebUrlEdit{nullptr};
-    QLabel *m_searchHelpLabel{nullptr};
+    QComboBox *m_newItemTypeCombo{nullptr};
     QLabel *m_actionSequenceLabel{nullptr};
 };
 
