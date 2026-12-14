@@ -374,10 +374,16 @@ namespace
         for (int row = 0; row < list->count(); ++row)
         {
             QListWidgetItem *item = list->item(row);
-            QWidget *widget = item != nullptr ? list->itemWidget(item) : nullptr;
-            if (widget == nullptr)
+            QWidget *cell = item != nullptr ? list->itemWidget(item) : nullptr;
+            if (cell == nullptr)
             {
                 continue;
+            }
+            // Slot rows wrap the chrome in a spacing cell; selection lives on the row.
+            QWidget *widget = cell->findChild<QWidget *>(QStringLiteral("reorderableListRow"));
+            if (widget == nullptr)
+            {
+                widget = cell;
             }
             const bool selected = row == current;
             if (widget->property("selected").toBool() == selected)
@@ -797,6 +803,7 @@ namespace
 
     constexpr auto kSectionCollapsedProperty = "sectionCollapsed";
     constexpr auto kExpandedMinHeightProperty = "expandedMinHeight";
+    constexpr auto kPackToContentProperty = "packToContent";
     constexpr auto kTopPackHostName = "splitterTopPackHost";
 
     /// @brief Hosts a vertical splitter above an external stretch so leftover
@@ -828,6 +835,7 @@ namespace
 
         bool anyExpanded = false;
         int lastExpanded = -1;
+        int lastGrowable = -1;
         for (int i = 0; i < splitter->count(); ++i)
         {
             QWidget *section = splitter->widget(i);
@@ -850,11 +858,27 @@ namespace
             {
                 anyExpanded = true;
                 lastExpanded = i;
-                splitter->setStretchFactor(i, 1);
-                const int floorHeight = std::max(section->minimumHeight(), section->minimumSizeHint().height());
-                if (sizes[i] < floorHeight)
+                const bool packToContent = section->property(kPackToContentProperty).toBool();
+                if (packToContent)
                 {
-                    sizes[i] = floorHeight;
+                    // Keep fully expanded but only as tall as the content needs.
+                    section->updateGeometry();
+                    const int naturalHeight = std::max(
+                        {1, section->minimumHeight(), section->minimumSizeHint().height(),
+                         section->sizeHint().height()});
+                    sizes[i] = naturalHeight;
+                    splitter->setStretchFactor(i, 0);
+                }
+                else
+                {
+                    lastGrowable = i;
+                    splitter->setStretchFactor(i, 1);
+                    const int floorHeight =
+                        std::max(section->minimumHeight(), section->minimumSizeHint().height());
+                    if (sizes[i] < floorHeight)
+                    {
+                        sizes[i] = floorHeight;
+                    }
                 }
             }
         }
@@ -890,9 +914,10 @@ namespace
 
                 const int available = std::max(contentSum, host->height());
                 const int leftover = available - contentSum;
-                if (leftover > 0 && lastExpanded >= 0)
+                const int growIndex = lastGrowable >= 0 ? lastGrowable : lastExpanded;
+                if (leftover > 0 && growIndex >= 0)
                 {
-                    sizes[lastExpanded] += leftover;
+                    sizes[growIndex] += leftover;
                 }
             }
             else
@@ -1459,9 +1484,11 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     actionEditorLayout->setSpacing(12);
 
     auto *actionEditorSplit = new QSplitter(Qt::Vertical);
+    actionEditorSplit->setObjectName(QStringLiteral("actionEditorSplit"));
     actionEditorSplit->setChildrenCollapsible(false);
 
     auto *actionSettingsGroup = new QGroupBox(m_actionEditor);
+    actionSettingsGroup->setProperty(kPackToContentProperty, true);
     auto *actionSettingsOuter = new QVBoxLayout(actionSettingsGroup);
     actionSettingsOuter->setContentsMargins(8, 8, 8, 8);
     actionSettingsOuter->setSpacing(6);
@@ -2726,7 +2753,6 @@ void SettingsWindow::refreshActionEditor()
     }
     refreshActionItemList();
     refreshActionSummary();
-    // Per-row editors own the live detail UI; keep the hidden shared stack idle.
     syncActionItemExpansion();
 }
 
@@ -2762,8 +2788,17 @@ void SettingsWindow::refreshSlotList()
         ReorderableListRow row = makeReorderableListRow(m_slotList, label, true);
         row.moveUpButton->setEnabled(slotIndex > 0);
         row.moveDownButton->setEnabled(slotIndex + 1 < count);
-        listItem->setSizeHint(QSize(row.widget->sizeHint().width(), row.widget->height()));
-        m_slotList->setItemWidget(listItem, row.widget);
+        // Match action-item list spacing (QVBoxLayout spacing 6). QListWidget
+        // stylesheet margins are ignored when setItemWidget fills the item.
+        constexpr int kSlotRowGap = 6;
+        auto *cell = new QWidget(m_slotList);
+        auto *cellLayout = new QVBoxLayout(cell);
+        cellLayout->setContentsMargins(0, 0, 0, kSlotRowGap);
+        cellLayout->setSpacing(0);
+        cellLayout->addWidget(row.widget);
+        listItem->setSizeHint(QSize(row.widget->sizeHint().width(),
+                                    row.widget->height() + kSlotRowGap));
+        m_slotList->setItemWidget(listItem, cell);
 
         connect(row.moveUpButton, &QToolButton::clicked, this, [this, slotIndex]()
                 {
@@ -4486,7 +4521,9 @@ void SettingsWindow::setSelectedAction(int index)
         return;
     }
 
-    if (m_selectionKind != SelectionKind::Action || m_actionList->currentRow() != index)
+    const bool selectionChanged =
+        m_selectionKind != SelectionKind::Action || m_actionList->currentRow() != index;
+    if (selectionChanged)
     {
         m_expandedActionItemIndices.clear();
     }
@@ -4499,6 +4536,23 @@ void SettingsWindow::setSelectedAction(int index)
     }
     m_actionList->setCurrentRow(index);
     refreshEditors();
+
+    if (selectionChanged)
+    {
+        // After layout settles: Action Settings at content height, Items take the rest.
+        QTimer::singleShot(0, this, [this]()
+                           {
+                               if (m_actionEditor == nullptr)
+                               {
+                                   return;
+                               }
+                               if (auto *split = m_actionEditor->findChild<QSplitter *>(
+                                       QStringLiteral("actionEditorSplit")))
+                               {
+                                   packSplitterSectionsToTop(split);
+                               }
+                           });
+    }
 }
 
 int SettingsWindow::currentMenuIndex() const
