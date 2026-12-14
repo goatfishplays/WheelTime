@@ -245,6 +245,7 @@ namespace
         QLabel *label{nullptr};
         QToolButton *moveUpButton{nullptr};
         QToolButton *moveDownButton{nullptr};
+        QToolButton *openButton{nullptr};
         QToolButton *removeButton{nullptr};
     };
 
@@ -278,7 +279,9 @@ namespace
     /// @brief Label + per-row Up/Down/Remove controls for slot and action-item lists.
     /// The row widget paints its own bar so text/controls stay inside it (QListWidget
     /// item chrome + setItemWidget padding often leaves labels outside the fill).
-    ReorderableListRow makeReorderableListRow(QWidget *parent, const QString &labelText)
+    /// When includeOpenButton is true (wheel slots), adds Open next to Remove.
+    ReorderableListRow makeReorderableListRow(QWidget *parent, const QString &labelText,
+                                              bool includeOpenButton = false)
     {
         ReorderableListRow row;
         row.widget = new QWidget(parent);
@@ -294,8 +297,8 @@ namespace
         row.label->setObjectName(QStringLiteral("reorderableListRowLabel"));
         row.label->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
         row.label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        row.label->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         row.label->setWordWrap(false);
+        row.label->setAttribute(Qt::WA_TransparentForMouseEvents, true);
 
         const auto makeRowButton = [&](Qt::ArrowType arrow, const QString &objectName,
                                        const QString &tooltip) -> QToolButton *
@@ -324,12 +327,21 @@ namespace
                                          QStringLiteral("Move up"));
         row.moveDownButton = makeRowButton(Qt::DownArrow, QStringLiteral("listRowButton"),
                                            QStringLiteral("Move down"));
+        if (includeOpenButton)
+        {
+            row.openButton = makeRowButton(Qt::RightArrow, QStringLiteral("listRowButton"),
+                                           QStringLiteral("Open action"));
+        }
         row.removeButton = makeRowButton(Qt::NoArrow, QStringLiteral("listRowRemoveButton"),
                                          QStringLiteral("Remove"));
 
         layout->addWidget(row.label, 1, Qt::AlignVCenter);
         layout->addWidget(row.moveUpButton, 0, Qt::AlignVCenter);
         layout->addWidget(row.moveDownButton, 0, Qt::AlignVCenter);
+        if (row.openButton != nullptr)
+        {
+            layout->addWidget(row.openButton, 0, Qt::AlignVCenter);
+        }
         layout->addWidget(row.removeButton, 0, Qt::AlignVCenter);
 
         const int rowHeight = std::max(48, row.widget->sizeHint().height());
@@ -1051,8 +1063,14 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     menuForm->addRow("", m_restoreMouseOnCloseCheck);
     menuForm->addRow("", m_deferUntilExitCheck);
     menuSettingsOuter->addWidget(menuSettingsToggle);
-    menuSettingsOuter->addWidget(menuSettingsBody);
-    bindCollapseToggle(menuSettingsToggle, menuSettingsBody, menuSettingsGroup);
+    // Scroll + low section floor (like Global) so splitter handles can move.
+    auto *menuSettingsScroll = wrapInScrollArea(menuSettingsBody, menuSettingsGroup);
+    menuSettingsScroll->setMinimumHeight(0);
+    menuSettingsOuter->addWidget(menuSettingsScroll, 1);
+    lockFormLabelsToFullText(menuForm);
+    lockScrollContentToHint(menuSettingsBody);
+    menuSettingsGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+    bindCollapseToggle(menuSettingsToggle, menuSettingsScroll, menuSettingsGroup, 140);
 
     auto *layoutOverridesGroup = new QGroupBox(m_menuEditor);
     auto *layoutOverridesOuter = new QVBoxLayout(layoutOverridesGroup);
@@ -1159,9 +1177,13 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     menuMouseRowLayout->addWidget(menuMouseControls, 1);
     layoutOverridesForm->addRow("Mouse on open", menuMouseRow);
 
-    bindCollapseToggle(layoutOverridesToggle, layoutOverridesBody, layoutOverridesGroup);
     layoutOverridesOuter->addWidget(layoutOverridesToggle);
-    layoutOverridesOuter->addWidget(layoutOverridesBody);
+    auto *layoutOverridesScroll = wrapInScrollArea(layoutOverridesBody, layoutOverridesGroup);
+    layoutOverridesScroll->setMinimumHeight(0);
+    layoutOverridesOuter->addWidget(layoutOverridesScroll, 1);
+    lockScrollContentToHint(layoutOverridesBody);
+    layoutOverridesGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+    bindCollapseToggle(layoutOverridesToggle, layoutOverridesScroll, layoutOverridesGroup, 140);
     menuEditorSplit->addWidget(menuSettingsGroup);
     menuEditorSplit->addWidget(layoutOverridesGroup);
 
@@ -1175,9 +1197,9 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     slotsLayout->setContentsMargins(0, 0, 0, 0);
     m_slotList = new ReorderListWidget(slotsBody);
     m_slotList->setObjectName("slotList");
-    m_slotList->setMinimumHeight(180);
+    m_slotList->setMinimumHeight(72);
     m_slotList->setUniformItemSizes(false);
-    m_slotList->setToolTip(QStringLiteral("Drag rows to reorder slots."));
+    m_slotList->setToolTip(QStringLiteral("Drag to reorder. Double-click a slot to open its action."));
     slotsLayout->addWidget(m_slotList, 1);
 
     // Match Action Items: Add on the left, selector on the right.
@@ -1193,7 +1215,8 @@ SettingsWindow::SettingsWindow(QWidget *parent)
     slotsLayout->addLayout(slotButtons);
     slotsOuter->addWidget(slotsToggle);
     slotsOuter->addWidget(slotsBody);
-    bindCollapseToggle(slotsToggle, slotsBody, slotsGroup);
+    slotsGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+    bindCollapseToggle(slotsToggle, slotsBody, slotsGroup, 140);
     menuEditorSplit->addWidget(slotsGroup);
     menuEditorSplit->setStretchFactor(0, 0);
     menuEditorSplit->setStretchFactor(1, 0);
@@ -3188,7 +3211,8 @@ void SettingsWindow::refreshSlotList()
 
         auto *listItem = new QListWidgetItem(m_slotList);
         listItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled);
-        ReorderableListRow row = makeReorderableListRow(m_slotList, label);
+        listItem->setData(Qt::UserRole, QString::fromStdString(actionId));
+        ReorderableListRow row = makeReorderableListRow(m_slotList, label, true);
         row.moveUpButton->setEnabled(slotIndex > 0);
         row.moveDownButton->setEnabled(slotIndex + 1 < count);
         listItem->setSizeHint(QSize(row.widget->sizeHint().width(), row.widget->height()));
@@ -3215,6 +3239,21 @@ void SettingsWindow::refreshSlotList()
                     m_menus[menuIndex].moveActionId(slotIndex, slotIndex + 1);
                     refreshMenuEditor();
                     m_slotList->setCurrentRow(slotIndex + 1);
+                });
+        connect(row.openButton, &QToolButton::clicked, this, [this, actionId]()
+                {
+                    if (m_actionSearchEdit != nullptr && !m_actionSearchEdit->text().isEmpty())
+                    {
+                        m_actionSearchEdit->clear();
+                    }
+                    for (int actionIndex = 0; actionIndex < static_cast<int>(m_actions.size()); ++actionIndex)
+                    {
+                        if (m_actions[actionIndex].id() == actionId)
+                        {
+                            setSelectedAction(actionIndex);
+                            return;
+                        }
+                    }
                 });
         connect(row.removeButton, &QToolButton::clicked, this, [this, slotIndex]()
                 {
